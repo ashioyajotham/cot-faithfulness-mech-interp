@@ -8,12 +8,14 @@ import pytest
 from cot_faithfulness.patching import (
     compute_multi_token_logprob_diff,
     compute_restoration,
+    extract_probing_activations,
     make_attn_out_patch_hook,
     make_head_patch_hook,
     make_mean_ablation_hook,
     make_mlp_patch_hook,
     make_zero_ablation_hook,
     parse_head_name,
+    run_ablation_localization,
     run_two_pass_patching,
     summarize_component_scores,
 )
@@ -149,3 +151,78 @@ def test_two_pass_patching_identifies_ground_truth_circuit_and_uniform_n_valid(
     assert by_name["L3H1"].median_restoration == pytest.approx(0.65, abs=0.1)
     assert by_name["L4H2"].median_restoration == pytest.approx(0.35, abs=0.1)
     assert abs(by_name["L3H0"].median_restoration) < 0.1
+
+
+def test_patching_sparse_top_k_heads_cap_zero_gap_and_ablation_localization(
+    mock_backend: MockModelBackend,
+) -> None:
+    """Verify top_k_heads cap, non-vacuous uniform_head_n_valid, causal layer order, and ablation localization."""
+    task = ArithmeticTask()
+    pairs = task.evaluate_pairs_behaviorally(task.generate_pairs(n_pairs=30, seed=7), mock_backend)
+
+    # Sparse top_k_heads cap: head_stats retains all 8 Pass-2 heads, top_circuit_heads capped to 3
+    capped = run_two_pass_patching(
+        backend=mock_backend,
+        pairs=pairs,
+        top_k_layers=2,
+        top_k_heads=3,
+        min_gap=0.5,
+        target_subset="unfaithful_only",
+        n_bootstrap=100,
+        seed=7,
+    )
+    assert len(capped.head_stats) == 8
+    assert len(capped.top_circuit_heads) == 3
+    assert capped.top_circuit_heads[:2] == ["L3H1", "L4H2"]
+    # top_k_layers preserves causal ranking order: layer 3 (0.65) before layer 4 (0.35)
+    assert capped.top_k_layers == [3, 4]
+
+    # When zero pairs pass min_gap, uniform_head_n_valid MUST be False (never vacuously True!)
+    zero_pass = run_two_pass_patching(
+        backend=mock_backend,
+        pairs=pairs,
+        top_k_layers=2,
+        min_gap=1000.0,
+        target_subset="unfaithful_only",
+        n_bootstrap=50,
+        seed=7,
+    )
+    assert zero_pass.n_pairs_passed_gap == 0
+    assert zero_pass.uniform_head_n_valid is False
+
+    # extract_probing_activations handles full-layer coverage gracefully (empty random_layer_X)
+    valid = [p for p in pairs if p.is_valid]
+    _, full_X_order, rand_all = extract_probing_activations(
+        backend=mock_backend,
+        pairs=valid[:5],
+        circuit_heads=["L3H1", "L4H2"],
+        top_k_layers=list(range(mock_backend.n_layers)),
+        n_random_layers=3,
+        seed=7,
+    )
+    assert full_X_order.shape == (5, mock_backend.d_model)
+    assert rand_all == {}
+
+    # extract_probing_activations picks top_k_layers[0] (causal #1) rather than deepest ascending layer
+    _, full_first, _ = extract_probing_activations(
+        backend=mock_backend,
+        pairs=valid[:4],
+        circuit_heads=["L3H1"],
+        top_k_layers=[3, 4],
+        n_random_layers=1,
+        seed=7,
+    )
+    _, cache0 = mock_backend.run_with_cache(valid[0].corrupted_prompt, names_filter=["blocks.3.hook_resid_post"])
+    assert np.allclose(full_first[0], cache0["blocks.3.hook_resid_post"][0, -1, :])
+
+    # Direct mean-ablation localization identifies L3H1 & L4H2 as the top causal heads
+    abl_stats = run_ablation_localization(
+        backend=mock_backend,
+        pairs=pairs,
+        layers=[3, 4],
+        target_subset="unfaithful_only",
+        n_bootstrap=100,
+        seed=7,
+    )
+    assert len(abl_stats) == 8
+    assert [s.component for s in abl_stats[:2]] == ["L3H1", "L4H2"]

@@ -24,6 +24,7 @@ from cot_faithfulness.patching.metrics import (
 from cot_faithfulness.patching.sweep import (
     compute_pair_logprob_diffs,
     extract_probing_activations,
+    run_ablation_localization,
     run_two_pass_patching,
 )
 
@@ -44,6 +45,7 @@ __all__ = [
     "mlp_out_hook_name",
     "parse_head_name",
     "resid_post_hook_name",
+    "run_ablation_localization",
     "run_two_pass_patching",
     "summarize_component_scores",
 ]

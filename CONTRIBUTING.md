@@ -1,9 +1,9 @@
 # Contributing to GlassChain
 
-Thank you for helping expand **GlassChain** — the open mechanistic interpretability workbench, benchmark, and interactive explorer for Chain-of-Thought (CoT) faithfulness!
+Thank you for helping expand **GlassChain** — the open mechanistic interpretability workbench, Python library, CLI, and interactive explorer built for the **Mechanistic Analysis of Chain-of-Thought** research project!
 
 We welcome two main kinds of contributions:
-1. **Community Benchmark Submissions**: running `cot-faith run` on new models, checkpoints, or tasks and submitting verified `manifest.json` bundles to the public leaderboard.
+1. **Community Benchmark Submissions**: running `glasschain run` (or `cot-faith run`) on new models, checkpoints, or tasks and submitting verified `manifest.json` bundles to the public leaderboard.
 2. **Code, Task & Explorer Contributions**: adding new reasoning tasks/corruptions, improving mechanistic analyses, or enhancing the GlassChain web explorer.
 
 ---
@@ -12,13 +12,22 @@ We welcome two main kinds of contributions:
 
 ### Local GPU Setup
 
+Install directly from PyPI, or from a local clone for development:
+
 ```bash
+# Option A: Install from PyPI with GPU/model dependencies
+pip install "glasschain[models]"
+
+# Option B: Editable install from source
 git clone https://github.com/ashioyajotham/cot-faithfulness-mech-interp.git
 cd cot-faithfulness-mech-interp
 uv pip install -e ".[models]"
+```
 
-# Run the full 4-stage pipeline (dataset -> activation patching -> probing -> causal ablation)
-cot-faith run \
+Run the full 5-stage pipeline (`dataset` -> `activation patching` -> `probing` -> `causal ablation` -> `manifest`). Both `glasschain` and `cot-faith` are registered CLI entry points, and `--out` accepts either an output directory (automatically writing `<dir>/manifest.json`) or an explicit `.json` path:
+
+```bash
+glasschain run \
   --model qwen25-1.5b-instruct \
   --task arithmetic \
   --n-pairs 500 \
@@ -37,7 +46,7 @@ You can pass either a built-in model key (`qwen25-1.5b-instruct`, `qwen25-7b-ins
 Every run emits `manifest.json` conforming to the canonical Pydantic v2 `BenchmarkManifest` schema (`src/cot_faithfulness/schema.py`). Verify it locally before opening a PR:
 
 ```bash
-cot-faith validate-manifest results/qwen25-1.5b-instruct_arithmetic/manifest.json
+glasschain validate-manifest results/qwen25-1.5b-instruct_arithmetic/manifest.json
 ```
 
 ---
@@ -53,7 +62,7 @@ You do **not** need to open a PR just to explore your model's mechanistic circui
 To compare multiple local runs side-by-side in a local dev build:
 
 ```bash
-cot-faith compare path/to/run1/manifest.json path/to/run2/manifest.json \
+glasschain compare path/to/run1/manifest.json path/to/run2/manifest.json \
   --out web/public/data/benchmark_index.json
 npm --prefix web run dev
 ```
@@ -75,9 +84,9 @@ To add your benchmark run to the public GlassChain leaderboard:
    - `pair_grouped_cv`: `StratifiedGroupKFold` grouped by `group_id` to prevent twin leakage
    - `scaled_balanced_probe`: standardized features with class-balanced regularization
    - `permutation_p_value_reported`: out-of-sample permutation selectivity test included
-   - `random_head_ablation_control`: causal ablation compared against random-$k$ head controls
+   - `random_head_ablation_control`: causal ablation compared against random-k head controls
 3. **Open a Pull Request** modifying only your new file(s) under `submissions/`.
-4. **Automated PR Verification**: GitHub Actions (`.github/workflows/validate-submission.yml`) automatically runs `cot-faith validate-manifest`, verifies every `rigor` flag, checks all embedded `sample_traces` for identical clean/corrupted prompts or answers, and posts a metric summary table on the workflow run.
+4. **Automated PR Verification**: GitHub Actions (`.github/workflows/validate-submission.yml`) automatically runs `glasschain validate-manifest` (also aliased as `cot-faith validate-manifest`), verifies every `rigor` flag, checks all embedded `sample_traces` for identical clean/corrupted prompts or answers, and posts a metric summary table on the workflow run.
 5. Once merged to `main`, `.github/workflows/deploy-pages.yml` automatically rebuilds and publishes the updated GlassChain Explorer.
 
 ---

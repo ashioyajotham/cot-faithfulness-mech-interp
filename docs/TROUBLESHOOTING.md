@@ -1,20 +1,22 @@
 # Troubleshooting Guide
 
-This guide covers common environment, GPU, CLI, and validation issues when setting up and running **GlassChain** (`cot-faithfulness` v2.1).
+This guide covers common environment, GPU, CLI, and validation issues when setting up and running **GlassChain** (`glasschain` / `cot-faithfulness` v2.1).
 
 ---
 
-## Python Version & `uv` Environment Setup
+## Python Version & Environment Setup
 
 ### Recommended Environment
 
-GlassChain supports **Python 3.10–3.12** and uses [`uv`](https://docs.astral.sh/uv/) with `pyproject.toml`. Avoid Python 3.13+ for GPU model runs because downstream ML wheels (`torch`, `transformer-lens`, `sentencepiece`) lag behind bleeding-edge Python releases.
+GlassChain supports **Python 3.10–3.12** and can be installed from PyPI (`glasschain`) or from source using [`uv`](https://docs.astral.sh/uv/) with `pyproject.toml`. Avoid Python 3.13+ for GPU model runs because downstream ML wheels (`torch`, `transformer-lens`, `sentencepiece`) lag behind bleeding-edge Python releases.
 
 ```bash
-# Install uv if you don't already have it
-curl -LsSf https://astral.sh/uv/install.sh | sh
+# Option A: Install directly from PyPI
+pip install glasschain
+pip install "glasschain[models]"
 
-# Create a clean Python 3.12 virtual environment
+# Option B: Source checkout with uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
 uv venv --python 3.12
 source .venv/bin/activate
 
@@ -25,17 +27,17 @@ uv pip install -e ".[dev]"
 uv pip install -e ".[all]"
 ```
 
-### Problem: `cot-faith: command not found` or `ModuleNotFoundError: No module named 'cot_faithfulness'`
+### Problem: `glasschain: command not found` / `cot-faith: command not found` or `ModuleNotFoundError`
 
-**Cause:** The package was not installed in editable mode into the active virtual environment, or you are invoking a system Python outside `.venv`.
+**Cause:** The package was not installed into the active virtual environment, or you are invoking a system Python outside `.venv`.
 
 **Fix:**
 
 ```bash
 source .venv/bin/activate
 uv pip install -e ".[dev]"
-which cot-faith
-python -c "import cot_faithfulness; print(cot_faithfulness.__file__)"
+which glasschain cot-faith
+python -c "import glasschain, cot_faithfulness; print(cot_faithfulness.__file__)"
 ```
 
 ---
@@ -98,7 +100,11 @@ Add `HF_TOKEN` in Colab's left-sidebar **Secrets** panel and toggle notebook acc
 
 ---
 
-## Schema & Methodological Validation Errors
+## CLI & Schema Validation Errors
+
+### Problem: Where is `manifest.json` written when passing `--out`?
+
+Passing a directory path (without a `.json` suffix) to `glasschain run ... --out results/my_run` automatically creates `results/my_run/manifest.json`. Passing an explicit `.json` path (e.g. `--out results/my_run.json`) writes directly to that file. Both `glasschain` and `cot-faith` support the exact same flags.
 
 ### Problem: `ValidationError: clean_prompt and corrupted_prompt must differ`
 
@@ -106,9 +112,9 @@ Add `HF_TOKEN` in Colab's left-sidebar **Secrets** panel and toggle notebook acc
 
 **Fix:** Inspect your custom task generator or prompt template to verify that every corruption mutates both the CoT text and the implied answer while preserving token alignment.
 
-### Problem: `cot-faith validate-manifest` Fails a `RigorChecklist` Check
+### Problem: `glasschain validate-manifest` Fails a `RigorChecklist` Check
 
-Run `cot-faith validate-manifest path/to/manifest.json` to inspect which field failed. Common causes:
+Run `glasschain validate-manifest path/to/manifest.json` (or `cot-faith validate-manifest`) to inspect which field failed. Common causes:
 - Running with `--n-pairs` too small to produce enough valid clean-correct pairs for 5-fold `StratifiedGroupKFold`. Increase `--n-pairs` (minimum ~50 for smoke tests, 500 for full runs).
 - Setting `do_sample=True` or mismatched `prepend_bos` flags in a custom script; always use deterministic greedy decoding (`do_sample=False`, `temperature=0.0`).
 

@@ -18,6 +18,7 @@ from cot_faithfulness.export.manifest_builder import (
     load_manifest,
     save_benchmark_index,
     save_manifest,
+    select_balanced_trace_pairs,
 )
 
 __all__ = [
@@ -34,4 +35,5 @@ __all__ = [
     "save_benchmark_index",
     "save_manifest",
     "save_pairs_jsonl",
+    "select_balanced_trace_pairs",
 ]

@@ -83,7 +83,7 @@ def export_to_hf_hub(
     except ImportError as exc:
         raise ImportError(
             "HuggingFace Hub export requires the `datasets` package. "
-            "Install with: pip install 'cot-faithfulness[models]'"
+            "Install with: pip install 'glasschain[models]'"
         ) from exc
 
     dataset = Dataset.from_list(records)

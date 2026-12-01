@@ -29,7 +29,7 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install cot-faithfulness (lightweight CPU package)
+      - name: Install glasschain (lightweight CPU package)
         run: uv pip install --system -e "."
 
       - name: Identify submission manifests to validate
@@ -59,8 +59,8 @@ jobs:
         shell: bash
         run: |
           while IFS= read -r manifest_file; do
-            echo "::group::cot-faith validate-manifest ${manifest_file}"
-            cot-faith validate-manifest "${manifest_file}"
+            echo "::group::glasschain validate-manifest ${manifest_file}"
+            glasschain validate-manifest "${manifest_file}"
             echo "::endgroup::"
           done < /tmp/submission_files.txt
 

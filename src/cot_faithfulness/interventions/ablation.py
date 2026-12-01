@@ -169,6 +169,17 @@ def run_cumulative_ablation(
 ) -> InterventionResult:
     """Run cumulative top-k head ablation alongside matched random-k head controls."""
     valid_pairs = [p for p in pairs if p.is_valid]
+    if not valid_pairs:
+        return InterventionResult(
+            ablation_method=ablation_method,
+            baseline_empty_hook_exact_match=False,
+            n_random_draws=n_random_draws,
+            steps=[],
+            best_flip_rate=0.0,
+            best_lift_over_random=0.0,
+            mean_faithful_preservation=0.0,
+        )
+
     unfaithful_pairs = [p for p in valid_pairs if p.label == 1]
     faithful_pairs = [p for p in valid_pairs if p.label == 0]
 
@@ -192,6 +203,17 @@ def run_cumulative_ablation(
                 baseline_match = False
                 break
 
+    if not target_heads:
+        return InterventionResult(
+            ablation_method=ablation_method,
+            baseline_empty_hook_exact_match=baseline_match,
+            n_random_draws=n_random_draws,
+            steps=[],
+            best_flip_rate=0.0,
+            best_lift_over_random=0.0,
+            mean_faithful_preservation=1.0,
+        )
+
     all_model_heads = [
         format_head_name(layer, head)
         for layer in range(backend.n_layers)
@@ -208,6 +230,7 @@ def run_cumulative_ablation(
     rng = random.Random(seed)
     random_draws_by_k: dict[int, list[list[str]]] = {}
     needed_heads: set[str] = set()
+    n_draws = max(0, n_random_draws)
     for k in valid_k_values:
         target_set = set(target_heads[:k])
         needed_heads.update(target_set)
@@ -215,7 +238,7 @@ def run_cumulative_ablation(
         if len(pool) < k:
             pool = list(all_model_heads)
         draws: list[list[str]] = []
-        for _ in range(max(1, n_random_draws)):
+        for _ in range(n_draws):
             draw = rng.sample(pool, k=min(k, len(pool)))
             draws.append(draw)
             needed_heads.update(draw)
@@ -253,7 +276,7 @@ def run_cumulative_ablation(
         r_flip_std = (
             float(np.std(rand_flip_rates, ddof=1)) if len(rand_flip_rates) > 1 else 0.0
         )
-        r_pres_mean = float(np.mean(rand_pres_rates)) if rand_pres_rates else 1.0
+        r_pres_mean = float(np.mean(rand_pres_rates)) if rand_pres_rates else 0.0
         lift = float(flip_rate - r_flip_mean)
 
         steps.append(

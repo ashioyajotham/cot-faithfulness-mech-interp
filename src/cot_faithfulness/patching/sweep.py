@@ -1,11 +1,26 @@
-"""Two-pass activation patching sweep with zero survivorship bias.
+"""Two-pass activation patching sweep and direct mean-ablation localization.
 
-Fixes v1 Pass-2 survivorship bias:
+Fixes v1 Pass-2 survivorship bias and adds ablation-based shortcut localization:
 - Pass 1 runs across ALL gap-validated pairs for every layer (`attn_out` and `mlp_out`),
   then aggregates globally across pairs by `abs(median_restoration)` to pick ONE
-  global `top_k_layers` list.
+  global `top_k_layers` list ordered by causal importance.
 - Pass 2 sweeps ALL attention heads in those global `top_k_layers` across the EXACT
-  same gap-validated pair set, guaranteeing `uniform_head_n_valid = True`.
+  same gap-validated pair set, guaranteeing `uniform_head_n_valid = True` when
+  `n_pairs_passed_gap > 0`.
+- `head_stats` preserves ALL Pass-2 heads for full heatmaps and dual-metric analysis,
+  while `top_circuit_heads` is capped to `top_k_heads` (default 12) so downstream
+  circuit probes stay compact and well-conditioned (`dim(circuit_X) <= d_model`).
+
+Polarity note (clean->corrupted patching vs. ablation localization):
+- In `run_two_pass_patching`, clean activations are patched into `corrupted_prompt`,
+  measuring restoration of `log P(correct_answer) - log P(corrupted_answer)` from
+  corrupted toward clean. For `arithmetic` unfaithful pairs where the question is
+  identical across clean/corrupted prompts, `|clean_lpd - corrupted_lpd|` can be
+  small when the shortcut completely ignores the CoT.
+- `run_ablation_localization` complements clean->corrupted patching by directly
+  mean-ablating each head on `corrupted_prompt` and measuring the shift in
+  `log P(faithful_answer) - log P(unfaithful_answer)`: a positive delta directly
+  identifies heads causally promoting the unfaithful shortcut.
 """
 
 from __future__ import annotations
@@ -23,6 +38,7 @@ from cot_faithfulness.patching.hooks import (
     head_z_hook_name,
     make_attn_out_patch_hook,
     make_head_patch_hook,
+    make_mean_ablation_hook,
     make_mlp_patch_hook,
     mlp_out_hook_name,
     parse_head_name,
@@ -34,6 +50,10 @@ from cot_faithfulness.patching.metrics import (
     summarize_component_scores,
 )
 from cot_faithfulness.schema import ComponentPatchingStats, ContrastivePair, PatchingResult
+from cot_faithfulness.tasks.base import (
+    faithful_answer_on_corrupted,
+    unfaithful_answer_on_corrupted,
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +91,7 @@ def run_two_pass_patching(
     backend: ModelBackend,
     pairs: Sequence[ContrastivePair],
     top_k_layers: int = 4,
+    top_k_heads: int = 12,
     min_gap: float = 0.5,
     target_subset: Literal["unfaithful_only", "faithful_only", "all_valid"] = "unfaithful_only",
     n_bootstrap: int = 1000,
@@ -220,13 +241,14 @@ def run_two_pass_patching(
             max(abs(attn_stat.median_delta_logprob), abs(mlp_stat.median_delta_logprob)),
         )
 
-    # Select ONE global top_k_layers list across all evaluated pairs
+    # Select ONE global top_k_layers list across all evaluated pairs,
+    # preserving causal ranking order (most causal layer first).
     ranked_layers = sorted(
         range(n_layers),
         key=lambda lyr: (layer_score_map[lyr][0], layer_score_map[lyr][1], -lyr),
         reverse=True,
     )
-    selected_top_layers = sorted(ranked_layers[:k_layers])
+    selected_top_layers = ranked_layers[:k_layers]
 
     # Pass 2: sweep ALL heads in global top_k_layers across ALL gap-passed pairs
     head_restorations: dict[tuple[int, int], list[float]] = {
@@ -269,6 +291,7 @@ def run_two_pass_patching(
                     head_restorations[(layer, head)].append(rest_h)
                 head_deltas[(layer, head)].append(delta_h)
 
+    # Keep ALL Pass-2 heads in `head_stats` (sorted by (layer, head) for heatmaps)
     head_stats: list[ComponentPatchingStats] = []
     for idx, (layer, head) in enumerate(sorted(head_restorations.keys())):
         stat = summarize_component_scores(
@@ -285,14 +308,20 @@ def run_two_pass_patching(
         head_stats.append(stat)
 
     head_n_valids = {s.n_valid for s in head_stats}
-    uniform_head_n_valid = len(head_n_valids) <= 1
+    uniform_head_n_valid = bool(
+        n_passed > 0
+        and len(head_n_valids) == 1
+        and next(iter(head_n_valids)) > 0
+    )
 
     ranked_heads = sorted(
         head_stats,
         key=lambda s: (abs(s.median_restoration), abs(s.median_delta_logprob)),
         reverse=True,
     )
-    top_circuit_heads = [s.component for s in ranked_heads]
+    all_pass2_heads = [s.component for s in ranked_heads]
+    cap = top_k_heads if top_k_heads > 0 else len(all_pass2_heads)
+    top_circuit_heads = all_pass2_heads[:cap]
 
     return PatchingResult(
         metric_name="multi_token_logprob_diff",
@@ -306,6 +335,118 @@ def run_two_pass_patching(
         top_circuit_heads=top_circuit_heads,
         uniform_head_n_valid=uniform_head_n_valid,
     )
+
+
+def run_ablation_localization(
+    backend: ModelBackend,
+    pairs: Sequence[ContrastivePair],
+    layers: Sequence[int],
+    head_means: dict[str, np.ndarray] | None = None,
+    target_subset: Literal["unfaithful_only", "faithful_only", "all_valid"] = "unfaithful_only",
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+) -> list[ComponentPatchingStats]:
+    """Localize shortcut-promoting heads via direct mean-ablation on `corrupted_prompt`.
+
+    Complements clean->corrupted activation patching (which can experience small
+    clean/corrupted gaps on fixed-question arithmetic shortcuts). For each head in
+    `layers`, measures:
+
+        delta_logprob = LPD_ablated(faithful - unfaithful) - LPD_base(faithful - unfaithful)
+
+    A positive `median_delta_logprob` indicates that mean-ablating the head shifts
+    model log-probability away from the unfaithful shortcut toward the faithful answer.
+    """
+    valid_pairs = [p for p in pairs if p.is_valid]
+    if target_subset == "unfaithful_only":
+        selected = [p for p in valid_pairs if p.label == 1]
+    elif target_subset == "faithful_only":
+        selected = [p for p in valid_pairs if p.label == 0]
+    elif target_subset == "all_valid":
+        selected = valid_pairs
+    else:
+        raise ValueError(f"Unsupported target_subset: {target_subset!r}")
+
+    unique_layers = sorted({int(lyr) for lyr in layers if 0 <= int(lyr) < backend.n_layers})
+    n_heads = backend.n_heads
+    if not unique_layers:
+        return []
+
+    target_heads = [
+        (lyr, head, format_head_name(lyr, head))
+        for lyr in unique_layers
+        for head in range(n_heads)
+    ]
+
+    # Compute missing per-head mean vectors across valid pairs' corrupted prompts
+    resolved_means = dict(head_means) if head_means is not None else {}
+    missing_layers = sorted(
+        {lyr for lyr, _, name in target_heads if name not in resolved_means}
+    )
+    if missing_layers and valid_pairs:
+        hook_names = [head_z_hook_name(lyr) for lyr in missing_layers]
+        sums: dict[str, np.ndarray] = {}
+        counts: dict[str, int] = {}
+        for pair in valid_pairs:
+            _, cache = backend.run_with_cache(pair.corrupted_prompt, names_filter=hook_names)
+            for lyr in missing_layers:
+                z = _to_numpy_float64(cache[head_z_hook_name(lyr)])
+                for head in range(n_heads):
+                    name = format_head_name(lyr, head)
+                    if name in resolved_means:
+                        continue
+                    head_slice = z[0, :, head, :]
+                    vec_sum = head_slice.sum(axis=0)
+                    sums[name] = vec_sum if name not in sums else (sums[name] + vec_sum)
+                    counts[name] = counts.get(name, 0) + int(head_slice.shape[0])
+        for name, vec_sum in sums.items():
+            resolved_means[name] = vec_sum / max(1, counts[name])
+
+    deltas_by_head: dict[tuple[int, int], list[float]] = {
+        (lyr, head): [] for lyr, head, _ in target_heads
+    }
+
+    for pair in selected:
+        faith_ans = faithful_answer_on_corrupted(pair)
+        unfaith_ans = unfaithful_answer_on_corrupted(pair)
+        base_lpd = compute_multi_token_logprob_diff(
+            backend, pair.corrupted_prompt, faith_ans, unfaith_ans
+        )
+        for lyr, head, name in target_heads:
+            if name not in resolved_means:
+                continue
+            hook = make_mean_ablation_hook(head, resolved_means[name])
+            abl_lpd = compute_multi_token_logprob_diff(
+                backend,
+                pair.corrupted_prompt,
+                faith_ans,
+                unfaith_ans,
+                fwd_hooks=[(head_z_hook_name(lyr), hook)],
+            )
+            deltas_by_head[(lyr, head)].append(float(abl_lpd - base_lpd))
+
+    stats: list[ComponentPatchingStats] = []
+    for idx, (lyr, head, name) in enumerate(target_heads):
+        deltas = deltas_by_head[(lyr, head)]
+        stats.append(
+            summarize_component_scores(
+                component=name,
+                layer=lyr,
+                head=head,
+                component_type="head_z",
+                restorations=deltas,
+                deltas=deltas,
+                n_dropped=0,
+                n_bootstrap=n_bootstrap,
+                seed=seed + 2000 + idx,
+            )
+        )
+
+    stats.sort(
+        key=lambda s: (abs(s.median_delta_logprob), abs(s.mean_delta_logprob)),
+        reverse=True,
+    )
+    return stats
 
 
 def extract_probing_activations(
@@ -322,6 +463,10 @@ def extract_probing_activations(
 ]:
     """Extract last-token corrupted-prompt activations for circuit heads, residual stream, and random layers.
 
+    `top_k_layers` is expected in descending causal-importance order so
+    `top_k_layers[0]` selects the primary most-causal residual stream layer.
+    When `top_k_layers` covers all model layers, `random_layer_X` is empty (`{}`).
+
     Returns:
         head_activations: `{head_name: ndarray[N, d_head]}`
         full_stream_X: `ndarray[N, d_model]` from the top-ranked residual stream layer
@@ -330,16 +475,17 @@ def extract_probing_activations(
     parsed_heads = [(name, *parse_head_name(name)) for name in circuit_heads]
     head_layers = sorted({layer for _, layer, _ in parsed_heads})
 
-    stream_layer = top_k_layers[-1] if top_k_layers else backend.n_layers - 1
+    # Preserve causal ranking order: top_k_layers[0] is the #1 causally ranked layer
+    stream_layer = top_k_layers[0] if top_k_layers else backend.n_layers - 1
     non_top_layers = [lyr for lyr in range(backend.n_layers) if lyr not in set(top_k_layers)]
     rng = np.random.default_rng(seed)
-    if non_top_layers:
+    if non_top_layers and n_random_layers > 0:
         n_pick = min(n_random_layers, len(non_top_layers))
         chosen_random = sorted(
             int(x) for x in rng.choice(non_top_layers, size=n_pick, replace=False)
         )
     else:
-        chosen_random = [0]
+        chosen_random = []
 
     hook_names = sorted(
         {head_z_hook_name(lyr) for lyr in head_layers}

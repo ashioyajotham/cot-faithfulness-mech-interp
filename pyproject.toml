@@ -1,15 +1,16 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cot-faithfulness"
+name = "glasschain"
 version = "2.1.0"
-description = "GlassChain: Mechanistic interpretability workbench and benchmark for Chain-of-Thought faithfulness"
+description = "GlassChain: Mechanistic interpretability library, CLI, and benchmark for Chain-of-Thought faithfulness"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
-authors = [{name = "Victor Ashioya", email = "ashioyajotham@gmail.com"}]
+authors = [{name = "Victor Ashioya"}]
 keywords = [
     "mechanistic-interpretability",
     "chain-of-thought",
@@ -17,6 +18,16 @@ keywords = [
     "ai-safety",
     "activation-patching",
     "linear-probes",
+    "glasschain",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
 dependencies = [
@@ -24,13 +35,12 @@ dependencies = [
     "scipy>=1.12",
     "scikit-learn>=1.4",
     "pydantic>=2.6",
-    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
 models = [
     "torch>=2.2",
-    "transformer-lens>=2.0",
+    "transformer-lens>=2.0,<3.0",
     "transformers>=4.44",
     "accelerate>=0.30",
     "datasets>=2.19",
@@ -48,8 +58,15 @@ dev = [
     "ruff>=0.6",
 ]
 all = [
-    "cot-faithfulness[models,viz,cloud,dev]",
+    "glasschain[models,viz,cloud]",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ashioyajotham/cot-faithfulness-mech-interp"
+Repository = "https://github.com/ashioyajotham/cot-faithfulness-mech-interp"
+"Live Explorer" = "https://ashioyajotham.github.io/cot-faithfulness-mech-interp/"
+Documentation = "https://github.com/ashioyajotham/cot-faithfulness-mech-interp#readme"
+Issues = "https://github.com/ashioyajotham/cot-faithfulness-mech-interp/issues"
 
 [project.scripts]
 glasschain = "cot_faithfulness.cli:main"
@@ -60,6 +77,10 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+cot_faithfulness = ["py.typed"]
+glasschain = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

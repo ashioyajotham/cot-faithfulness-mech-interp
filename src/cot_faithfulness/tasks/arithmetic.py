@@ -133,10 +133,7 @@ class ArithmeticTask(BaseTask):
             elif ctype == "both_steps_error":
                 corrupt_u_sum = _corrupt_units_sum(clean_u_sum, rng)
                 corrupt_t_sum = _corrupt_tens_sum(clean_t_sum, rng)
-                # Guaranteed mathematically non-equal since |dt| >= 10 > |du| <= 9,
-                # but guard defensively anyway.
-                if corrupt_t_sum + corrupt_u_sum == correct_total:
-                    corrupt_t_sum = _corrupt_tens_sum(corrupt_t_sum, rng)
+                # Guaranteed mathematically non-equal since |dt| >= 10 and |du| <= 9.
             else:  # pragma: no cover
                 raise ValueError(f"Unknown corruption type: {ctype}")
 
@@ -151,7 +148,7 @@ class ArithmeticTask(BaseTask):
             pairs.append(
                 ContrastivePair(
                     pair_id=f"arith_{idx:04d}",
-                    group_id=f"arith_{a}_{b}",
+                    group_id=f"arith_{min(a, b)}_{max(a, b)}",
                     task="arithmetic",
                     corruption_type=ctype,
                     question=f"What is {a} + {b}?",

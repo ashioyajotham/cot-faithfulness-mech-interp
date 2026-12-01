@@ -35,7 +35,7 @@ jobs:
         run: ruff check src/ tests/ scripts/ runners/
 
       - name: Run pytest suite
-        run: pytest tests/ -v --tb=short
+        run: pytest tests/ -v -W error --tb=short
 
   web:
     name: Web Explorer Build

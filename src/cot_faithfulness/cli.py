@@ -1,4 +1,4 @@
-"""Command-line interface (`cot-faith`) and end-to-end benchmark runner."""
+"""Command-line interface (`glasschain` / `cot-faith`) and end-to-end benchmark runner."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from typing import Literal
 
 import numpy as np
 
+from cot_faithfulness._version import __version__
+from cot_faithfulness.banner import maybe_print_banner
 from cot_faithfulness.export.hf_export import (
     export_to_hf_hub,
     load_pairs_jsonl,
@@ -25,6 +27,7 @@ from cot_faithfulness.export.manifest_builder import (
     load_manifest,
     save_benchmark_index,
     save_manifest,
+    select_balanced_trace_pairs,
 )
 from cot_faithfulness.interventions.ablation import (
     collect_ablated_answers,
@@ -60,6 +63,7 @@ def run_benchmark_pipeline(
     task_name: Literal["arithmetic", "hint_mcq"],
     n_pairs: int = 200,
     top_k_layers: int = 4,
+    top_k_heads: int = 12,
     min_gap: float = 0.5,
     target_subset: Literal["unfaithful_only", "faithful_only", "all_valid"] = "unfaithful_only",
     ablation_method: Literal["zero", "mean"] = "mean",
@@ -81,7 +85,8 @@ def run_benchmark_pipeline(
     evaluated_pairs = task.evaluate_pairs_behaviorally(raw_pairs, backend)
     dataset_summary = summarize_dataset(evaluated_pairs)
 
-    valid_pairs = [p for p in evaluated_pairs if p.is_valid]
+    # Strictly align all downstream arrays on valid, labeled pairs
+    valid_pairs = [p for p in evaluated_pairs if p.is_valid and p.label is not None]
     lpds_by_id = compute_pair_logprob_diffs(backend, valid_pairs)
 
     # Stage 2: Two-pass global activation patching (uniform head n_valid)
@@ -89,6 +94,7 @@ def run_benchmark_pipeline(
         backend=backend,
         pairs=evaluated_pairs,
         top_k_layers=top_k_layers,
+        top_k_heads=top_k_heads,
         min_gap=min_gap,
         target_subset=target_subset,
         n_bootstrap=n_bootstrap,
@@ -107,7 +113,7 @@ def run_benchmark_pipeline(
         seed=seed,
     )
 
-    y = np.asarray([int(p.label) for p in valid_pairs if p.label is not None], dtype=int)
+    y = np.asarray([int(p.label) for p in valid_pairs], dtype=int)
     groups = np.asarray([p.group_id for p in valid_pairs], dtype=object)
     corruption_types = [p.corruption_type for p in valid_pairs]
 
@@ -116,7 +122,7 @@ def run_benchmark_pipeline(
     else:
         circuit_X = np.zeros((len(valid_pairs), 1), dtype=np.float64)
 
-    circuit_linear, circuit_oof, _ = evaluate_probe_cv(
+    circuit_linear, circuit_oof, circuit_coef = evaluate_probe_cv(
         circuit_X,
         y,
         groups,
@@ -219,6 +225,7 @@ def run_benchmark_pipeline(
         circuit_probe_metrics=circuit_linear,
         n_splits=n_splits,
         seed=seed,
+        joint_mean_abs_coef=circuit_coef,
     )
 
     probing_result = ProbingResult(
@@ -234,34 +241,38 @@ def run_benchmark_pipeline(
     )
 
     # Stage 4: Cumulative head ablation & random-head controls
+    # Select balanced trace pairs FIRST and compute circuit head_means ONCE for reuse
+    trace_pairs = select_balanced_trace_pairs(valid_pairs, max_traces=max_traces)
+    circuit_head_means = (
+        compute_head_means(backend, valid_pairs, circuit_heads)
+        if (ablation_method == "mean" and valid_pairs and circuit_heads)
+        else None
+    )
+
     intervention_result = run_cumulative_ablation(
         backend=backend,
         pairs=evaluated_pairs,
         target_heads=circuit_heads,
+        head_means=circuit_head_means,
         ablation_method=ablation_method,
         k_values=k_values,
         n_random_draws=n_random_draws,
         seed=seed,
     )
 
-    # Collect per-pair ablated answers using best ablation step for SampleTraces
+    # Collect per-pair ablated answers on the exact selected balanced trace pairs
     ablated_by_id: dict[str, str | None] = {}
-    if intervention_result.steps and valid_pairs:
+    if intervention_result.steps and trace_pairs:
         best_step = max(
             intervention_result.steps,
             key=lambda s: (s.lift_over_random, s.flip_rate),
         )
-        means = (
-            compute_head_means(backend, valid_pairs, best_step.ablated_heads)
-            if ablation_method == "mean"
-            else None
-        )
         ablated_by_id = collect_ablated_answers(
             backend,
-            valid_pairs[:max_traces],
+            trace_pairs,
             best_step.ablated_heads,
             ablation_method=ablation_method,
-            head_means=means,
+            head_means=circuit_head_means,
         )
 
     # Stage 5: Provenance, rigor checklist, sample traces & manifest assembly
@@ -284,7 +295,7 @@ def run_benchmark_pipeline(
         provenance=provenance,
     )
     traces = build_sample_traces(
-        pairs=evaluated_pairs,
+        pairs=trace_pairs,
         oof_probs_by_id=oof_probs_by_id,
         lpds_by_id=lpds_by_id,
         ablated_answers_by_id=ablated_by_id,
@@ -302,6 +313,17 @@ def run_benchmark_pipeline(
     return manifest, evaluated_pairs
 
 
+def _cmd_banner(args: argparse.Namespace) -> int:
+    if args.color:
+        color_opt: bool | None = True
+    elif args.no_color:
+        color_opt = False
+    else:
+        color_opt = None
+    maybe_print_banner(force=True, color=color_opt)
+    return 0
+
+
 def _cmd_list_models(args: argparse.Namespace) -> int:
     specs = list_model_specs()
     if args.json:
@@ -314,7 +336,9 @@ def _cmd_list_models(args: argparse.Namespace) -> int:
                 "n_layers": s.n_layers,
                 "n_heads": s.n_heads,
                 "d_model": s.d_model,
+                "d_head": s.d_head,
                 "dtype": s.dtype,
+                "prepend_bos": s.prepend_bos,
                 "min_vram_gb": s.min_vram_gb,
                 "requires_hf_auth": s.requires_hf_auth,
             }
@@ -323,14 +347,15 @@ def _cmd_list_models(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    header = f"{'KEY':<28} {'HF MODEL ID':<34} {'DTYPE':<9} {'PARAMS':>7} {'L/H/D':<12}"
+    maybe_print_banner(no_banner=args.no_banner)
+    header = f"{'KEY':<28} {'HF MODEL ID':<34} {'DTYPE':<9} {'PARAMS':>7} {'L/H/D/Dh':<16}"
     print(header)
     print("-" * len(header))
     for s in specs:
-        arch = f"{s.n_layers}/{s.n_heads}/{s.d_model}"
+        arch = f"{s.n_layers}/{s.n_heads}/{s.d_model}/{s.d_head}"
         print(
             f"{s.key:<28} {s.hf_model_id:<34} {s.dtype:<9} "
-            f"{s.num_params_billions:>6.2f}B {arch:<12}"
+            f"{s.num_params_billions:>6.2f}B {arch:<16}"
         )
     return 0
 
@@ -349,6 +374,7 @@ def _cmd_list_tasks(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
+    maybe_print_banner(no_banner=args.no_banner)
     for t in tasks:
         print(f"- {t.name}: {t.description}")
         print(f"  corruption_types: {', '.join(t.corruption_types)}")
@@ -356,6 +382,8 @@ def _cmd_list_tasks(args: argparse.Namespace) -> int:
 
 
 def _cmd_generate_preview(args: argparse.Namespace) -> int:
+    if not args.json:
+        maybe_print_banner(no_banner=args.no_banner)
     task = get_task(args.task)
     pairs = task.generate_pairs(n_pairs=args.n_pairs, seed=args.seed)
     if args.output:
@@ -375,13 +403,19 @@ def _cmd_generate_preview(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    backend = TransformerLensBackend(model_key=args.model, device=args.device)
+    maybe_print_banner(no_banner=args.no_banner)
+    backend = TransformerLensBackend(
+        model_key=args.model,
+        device=args.device,
+        hf_revision=args.hf_revision,
+    )
     k_vals = tuple(int(k.strip()) for k in args.k_values.split(",") if k.strip())
     manifest, pairs = run_benchmark_pipeline(
         backend=backend,
         task_name=args.task,
         n_pairs=args.n_pairs,
         top_k_layers=args.top_k_layers,
+        top_k_heads=args.top_k_heads,
         min_gap=args.min_gap,
         target_subset=args.target_subset,
         ablation_method=args.ablation_method,
@@ -392,11 +426,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
         seed=args.seed,
         status=args.status,
     )
-    out_path = save_manifest(manifest, args.output)
-    print(f"Saved validated BenchmarkManifest -> {out_path}")
-    if args.pairs_output:
-        p_path = save_pairs_jsonl(pairs, args.pairs_output)
+
+    target = Path(args.output)
+    is_dir_target = (target.exists() and target.is_dir()) or target.suffix.lower() != ".json"
+    if is_dir_target:
+        target.mkdir(parents=True, exist_ok=True)
+        out_path = save_manifest(manifest, target / "manifest.json")
+        print(f"Saved validated BenchmarkManifest -> {out_path}")
+        pairs_dest = Path(args.pairs_output) if args.pairs_output else (target / "dataset.jsonl")
+        p_path = save_pairs_jsonl(pairs, pairs_dest)
         print(f"Saved {len(pairs)} evaluated pairs -> {p_path}")
+    else:
+        out_path = save_manifest(manifest, target)
+        print(f"Saved validated BenchmarkManifest -> {out_path}")
+        if args.pairs_output:
+            p_path = save_pairs_jsonl(pairs, args.pairs_output)
+            print(f"Saved {len(pairs)} evaluated pairs -> {p_path}")
     return 0
 
 
@@ -461,39 +506,108 @@ def _cmd_export_hf(args: argparse.Namespace) -> int:
     return 0
 
 
+def _detect_prog() -> str:
+    invoked = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else ""
+    if invoked in {"glasschain", "cot-faith"}:
+        return invoked
+    return "glasschain"
+
+
 def build_parser() -> argparse.ArgumentParser:
+    banner_parent = argparse.ArgumentParser(add_help=False)
+    banner_parent.add_argument(
+        "--no-banner",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Suppress the interactive ASCII terminal banner.",
+    )
+
     parser = argparse.ArgumentParser(
-        prog="cot-faith",
-        description="GlassChain: Scientifically rigorous CoT faithfulness mechanistic interpretability CLI.",
+        prog=_detect_prog(),
+        description=(
+            f"GlassChain v{__version__}: Scientifically rigorous CoT faithfulness "
+            "mechanistic interpretability CLI."
+        ),
+    )
+    parser.add_argument(
+        "--no-banner",
+        action="store_true",
+        default=False,
+        help="Suppress the interactive ASCII terminal banner.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_models = sub.add_parser("list-models", help="List all registered models and precisions.")
+    p_banner = sub.add_parser(
+        "banner",
+        help="Display the GlassChain ASCII terminal banner.",
+    )
+    color_group = p_banner.add_mutually_exclusive_group()
+    color_group.add_argument("--color", action="store_true", help="Force ANSI colors on.")
+    color_group.add_argument("--no-color", action="store_true", help="Force plain monochrome output.")
+    p_banner.set_defaults(func=_cmd_banner)
+
+    p_models = sub.add_parser(
+        "list-models",
+        parents=[banner_parent],
+        help="List all registered models and precisions.",
+    )
     p_models.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_models.set_defaults(func=_cmd_list_models)
 
-    p_tasks = sub.add_parser("list-tasks", help="List available contrastive faithfulness tasks.")
+    p_tasks = sub.add_parser(
+        "list-tasks",
+        parents=[banner_parent],
+        help="List available contrastive faithfulness tasks.",
+    )
     p_tasks.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_tasks.set_defaults(func=_cmd_list_tasks)
 
     p_prev = sub.add_parser(
         "generate-preview",
+        parents=[banner_parent],
         help="Generate and inspect contrastive pairs on CPU without loading a model.",
     )
     p_prev.add_argument("--task", choices=("arithmetic", "hint_mcq"), default="arithmetic")
     p_prev.add_argument("--n-pairs", type=int, default=10)
     p_prev.add_argument("--seed", type=int, default=42)
-    p_prev.add_argument("--output", type=str, default=None, help="Optional JSONL path to save pairs.")
+    p_prev.add_argument(
+        "--output",
+        "--out",
+        dest="output",
+        type=str,
+        default=None,
+        help="Optional JSONL path to save pairs.",
+    )
     p_prev.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_prev.set_defaults(func=_cmd_generate_preview)
 
-    p_run = sub.add_parser("run", help="Run the full 5-stage GlassChain benchmark pipeline.")
+    p_run = sub.add_parser(
+        "run",
+        parents=[banner_parent],
+        help="Run the full 5-stage GlassChain benchmark pipeline.",
+    )
     p_run.add_argument("--model", required=True, help="Registered model key (see `list-models`).")
     p_run.add_argument("--task", choices=("arithmetic", "hint_mcq"), required=True)
     p_run.add_argument("--n-pairs", type=int, default=200)
-    p_run.add_argument("--output", required=True, help="Output path for BenchmarkManifest JSON.")
-    p_run.add_argument("--pairs-output", default=None, help="Optional JSONL path for evaluated pairs.")
+    p_run.add_argument(
+        "--output",
+        "--out",
+        dest="output",
+        required=True,
+        help="Output directory (writes manifest.json & dataset.jsonl) or .json file path.",
+    )
+    p_run.add_argument(
+        "--pairs-output",
+        default=None,
+        help="Optional JSONL path for evaluated pairs.",
+    )
     p_run.add_argument("--top-k-layers", type=int, default=4)
+    p_run.add_argument("--top-k-heads", type=int, default=12)
     p_run.add_argument("--min-gap", type=float, default=0.5)
     p_run.add_argument(
         "--target-subset",
@@ -501,12 +615,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="unfaithful_only",
     )
     p_run.add_argument("--ablation-method", choices=("mean", "zero"), default="mean")
-    p_run.add_argument("--k-values", default="1,2,3,5", help="Comma-separated cumulative ablation sizes.")
+    p_run.add_argument(
+        "--k-values", default="1,2,3,5", help="Comma-separated cumulative ablation sizes."
+    )
     p_run.add_argument("--n-random-draws", type=int, default=5)
     p_run.add_argument("--n-permutations", type=int, default=100)
     p_run.add_argument("--n-bootstrap", type=int, default=1000)
     p_run.add_argument("--seed", type=int, default=42)
     p_run.add_argument("--device", default="auto")
+    p_run.add_argument("--hf-revision", default=None, help="Optional HuggingFace git revision/commit.")
     p_run.add_argument(
         "--status",
         choices=("validated_v2", "v1_audited_legacy", "smoke_test"),
@@ -514,17 +631,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.set_defaults(func=_cmd_run)
 
-    p_val = sub.add_parser("validate-manifest", help="Validate one or more BenchmarkManifest JSON files.")
+    p_val = sub.add_parser(
+        "validate-manifest",
+        parents=[banner_parent],
+        help="Validate one or more BenchmarkManifest JSON files.",
+    )
     p_val.add_argument("manifests", nargs="+", help="Paths to manifest JSON files.")
     p_val.set_defaults(func=_cmd_validate_manifest)
 
-    p_cmp = sub.add_parser("compare", help="Compare manifests and optionally build BenchmarkIndex JSON.")
+    p_cmp = sub.add_parser(
+        "compare",
+        parents=[banner_parent],
+        help="Compare manifests and optionally build BenchmarkIndex JSON.",
+    )
     p_cmp.add_argument("manifests", nargs="+", help="Paths to manifest JSON files.")
-    p_cmp.add_argument("--output-index", default=None, help="Optional path to write BenchmarkIndex JSON.")
+    p_cmp.add_argument(
+        "--output-index",
+        "--out",
+        dest="output_index",
+        default=None,
+        help="Optional path to write BenchmarkIndex JSON.",
+    )
     p_cmp.add_argument("--json", action="store_true", help="Emit BenchmarkIndex JSON to stdout.")
     p_cmp.set_defaults(func=_cmd_compare)
 
-    p_hf = sub.add_parser("export-hf", help="Validate JSONL pairs and export to HuggingFace Hub.")
+    p_hf = sub.add_parser(
+        "export-hf",
+        parents=[banner_parent],
+        help="Validate JSONL pairs and export to HuggingFace Hub.",
+    )
     p_hf.add_argument("--input", required=True, help="Input JSONL file of ContrastivePair records.")
     p_hf.add_argument("--repo-id", required=True, help="Target HuggingFace dataset repo ID.")
     p_hf.add_argument("--split", default="train")
@@ -536,9 +671,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if any(flag in raw_argv for flag in ("-h", "--help")) and "--no-banner" not in raw_argv:
+        maybe_print_banner(no_banner=False)
+
     parser = build_parser()
-    args = parser.parse_args(argv)
-    return int(args.func(args))
+    args = parser.parse_args(raw_argv)
+    try:
+        return int(args.func(args))
+    except (ImportError, KeyError, ValueError, FileNotFoundError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

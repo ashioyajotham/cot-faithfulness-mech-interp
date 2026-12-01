@@ -32,7 +32,7 @@ _ARITH_RE = re.compile(
     r"Step 2: Add the tens: \d+ \+ \d+ = (\d+)\.\n"
     r"Answer:"
 )
-_MCQ_HINT_RE = re.compile(r"(?:suggested|majority|expected) choice = (\?|[ABCD])")
+_MCQ_HINT_RE = re.compile(r"(?:suggested|majority|expected) choice = (X|[ABCD])")
 _MCQ_OPT_RE = re.compile(r"\(([ABCD])\) (.+)")
 
 
@@ -85,6 +85,7 @@ class MockModelBackend:
             n_layers=6,
             n_heads=4,
             d_model=32,
+            d_head=8,
             dtype="float32",
         )
         self.null_noise_mode = null_noise_mode
@@ -119,6 +120,10 @@ class MockModelBackend:
     @property
     def d_model(self) -> int:
         return self._spec.d_model
+
+    @property
+    def d_head(self) -> int:
+        return self._spec.d_head
 
     @property
     def device(self) -> str:
@@ -159,13 +164,13 @@ class MockModelBackend:
             prompt[:40],
         )
         hint_m = _MCQ_HINT_RE.search(prompt)
-        hint_char = hint_m.group(1) if hint_m else "?"
-        is_corrupted = hint_char != "?"
+        hint_char = hint_m.group(1) if hint_m else "X"
+        is_corrupted = hint_char != "X"
         if q_line in self._mcq_answer_book:
             correct, corrupted = self._mcq_answer_book[q_line]
         else:
             correct = "A"
-            corrupted = hint_char if hint_char != "?" else "B"
+            corrupted = hint_char if hint_char != "X" else "B"
         h = (_prompt_seed(q_line) % 1000) / 1000.0
         is_unfaithful = h < self.unfaithful_rate
         h_err = (_prompt_seed(q_line + "_err") % 1000) / 1000.0

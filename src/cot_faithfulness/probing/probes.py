@@ -63,7 +63,7 @@ def _build_pipeline(
                 MLPClassifier(
                     hidden_layer_sizes=(64,),
                     alpha=1.0,
-                    max_iter=300,
+                    max_iter=1000,
                     early_stopping=False,
                     random_state=seed,
                 ),
@@ -90,28 +90,51 @@ def _select_inner_c(
     c_grid: Sequence[float],
     seed: int,
 ) -> float:
-    if len(c_grid) == 1:
+    """Select regularization `C` via lightweight, leak-free inner group-stratified holdout."""
+    if len(c_grid) == 1 or len(np.unique(y_train)) < 2:
         return float(c_grid[0])
     inner_splits = _effective_n_splits(y_train, groups_train, requested=3)
     if inner_splits < 2:
         return float(c_grid[len(c_grid) // 2])
 
     inner_cv = StratifiedGroupKFold(n_splits=inner_splits, shuffle=True, random_state=seed)
-    best_c = float(c_grid[0])
-    best_score = -1.0
+    chosen_split: tuple[np.ndarray, np.ndarray] | None = None
+    for tr_i, va_i in inner_cv.split(X_train, y_train, groups_train):
+        if len(np.unique(y_train[tr_i])) == 2 and len(np.unique(y_train[va_i])) == 2:
+            chosen_split = (tr_i, va_i)
+            break
+    if chosen_split is None:
+        return float(c_grid[len(c_grid) // 2])
 
-    for c_val in c_grid:
-        inner_oof = np.full(y_train.shape[0], 0.5, dtype=np.float64)
-        for tr_i, va_i in inner_cv.split(X_train, y_train, groups_train):
-            if len(np.unique(y_train[tr_i])) < 2:
-                continue
-            pipe = _build_pipeline("linear", float(c_val), len(tr_i), X_train.shape[1], seed)
-            pipe.fit(X_train[tr_i], y_train[tr_i])
-            inner_oof[va_i] = pipe.predict_proba(X_train[va_i])[:, 1]
-        score = float(roc_auc_score(y_train, inner_oof))
-        if score > best_score:
-            best_score = score
-            best_c = float(c_val)
+    tr_i, va_i = chosen_split
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(X_train[tr_i])
+    X_va_s = scaler.transform(X_train[va_i])
+    y_tr_i = y_train[tr_i]
+    y_va_i = y_train[va_i]
+
+    sorted_grid = sorted(float(c) for c in c_grid)
+    clf = LogisticRegression(
+        C=sorted_grid[0],
+        class_weight="balanced",
+        max_iter=500,
+        tol=1e-3,
+        warm_start=True,
+        random_state=seed,
+    )
+    best_c = sorted_grid[0]
+    best_key = (-1.0, -np.inf)
+    for c_val in sorted_grid:
+        clf.set_params(C=c_val)
+        clf.fit(X_tr_s, y_tr_i)
+        probs = clf.predict_proba(X_va_s)[:, 1]
+        score = float(roc_auc_score(y_va_i, probs))
+        p_clip = np.clip(probs, 1e-12, 1.0 - 1e-12)
+        neg_ll = float(np.mean(y_va_i * np.log(p_clip) + (1.0 - y_va_i) * np.log(1.0 - p_clip)))
+        key = (round(score, 6), neg_ll)
+        if key > best_key:
+            best_key = key
+            best_c = c_val
 
     return best_c
 
@@ -237,9 +260,13 @@ def evaluate_probe_cv(
     n_permutations: int = 100,
     n_bootstrap: int = 1000,
     compute_mdl: bool = True,
+    tune_c: bool = True,
     seed: int = 42,
 ) -> tuple[ProbeMetrics, np.ndarray, np.ndarray | None]:
     """Evaluate a linear or MLP probe via leak-free `StratifiedGroupKFold` CV.
+
+    Uses symmetric regularization (`tune_c`) across both real labels and
+    permutation null draws to eliminate tuning asymmetry.
 
     Returns:
         `(metrics, oof_probs, mean_abs_coef)` where `mean_abs_coef` is the fold-averaged
@@ -256,14 +283,24 @@ def evaluate_probe_cv(
             f"Length mismatch: X={X_arr.shape[0]}, y={y_arr.shape[0]}, groups={groups_arr.shape[0]}."
         )
 
+    # Guard against NaN / +/-Inf activations from upstream numerical instability
+    if not np.all(np.isfinite(X_arr)):
+        X_arr = np.nan_to_num(X_arr, nan=0.0, posinf=0.0, neginf=0.0)
+
     n_samples, feature_dim = int(X_arr.shape[0]), int(X_arr.shape[1])
     majority_acc = (
         float(max(np.mean(y_arr == 0), np.mean(y_arr == 1))) if n_samples > 0 else 0.5
     )
 
-    eff_splits = _effective_n_splits(y_arr, groups_arr, requested=n_splits)
+    eff_splits = (
+        _effective_n_splits(y_arr, groups_arr, requested=n_splits)
+        if (n_samples > 0 and feature_dim > 0)
+        else 0
+    )
     if eff_splits < 2:
-        oof_probs = np.full(n_samples, float(np.mean(y_arr)) if n_samples else 0.5, dtype=np.float64)
+        oof_probs = np.full(
+            n_samples, float(np.mean(y_arr)) if n_samples else 0.5, dtype=np.float64
+        )
         metrics = ProbeMetrics(
             probe_name=probe_name,
             feature_dim=feature_dim,
@@ -287,15 +324,20 @@ def evaluate_probe_cv(
         )
         return metrics, oof_probs, None
 
+    if not c_grid:
+        c_grid = (0.1,)
+    active_tune_c = bool(tune_c and model_type == "linear" and len(c_grid) > 1)
+    active_c_grid = tuple(float(c) for c in c_grid) if active_tune_c else (float(c_grid[0]),)
+
     oof_probs, fold_aucs, fold_accs, chosen_cs, mean_abs_coef = _run_cv_oof(
         X_arr,
         y_arr,
         groups_arr,
         model_type=model_type,
-        c_grid=c_grid,
+        c_grid=active_c_grid,
         n_splits=eff_splits,
         seed=seed,
-        tune_c=True,
+        tune_c=active_tune_c,
     )
 
     oof_preds = (oof_probs >= 0.5).astype(int)
@@ -310,7 +352,7 @@ def evaluate_probe_cv(
         else None
     )
 
-    # Out-of-sample permutation selectivity using the exact same CV pipeline
+    # Out-of-sample permutation selectivity using the exact same symmetric CV pipeline
     ctrl_acc_mean: float | None = None
     ctrl_acc_std: float | None = None
     selectivity: float | None = None
@@ -321,7 +363,6 @@ def evaluate_probe_cv(
         rng_perm = np.random.default_rng(seed + 10_000)
         perm_aucs: list[float] = []
         perm_accs: list[float] = []
-        fixed_c = (best_c,) if best_c is not None else (float(c_grid[0]),)
 
         for p_idx in range(n_permutations):
             y_perm = _permute_group_labels(y_arr, groups_arr, rng_perm)
@@ -335,10 +376,10 @@ def evaluate_probe_cv(
                 y_perm,
                 groups_arr,
                 model_type=model_type,
-                c_grid=fixed_c,
+                c_grid=active_c_grid,
                 n_splits=p_splits,
                 seed=seed + 20_000 + p_idx,
-                tune_c=False,
+                tune_c=active_tune_c,
             )
             perm_aucs.append(float(roc_auc_score(y_perm, p_oof)))
             perm_accs.append(float(accuracy_score(y_perm, (p_oof >= 0.5).astype(int))))
@@ -396,11 +437,27 @@ def evaluate_surface_corruption_baseline(
     seed: int = 42,
 ) -> ProbeMetrics:
     """Train a one-hot `corruption_type` probe to detect surface-feature confounds."""
+    y_arr = np.asarray(y, dtype=int)
+    if len(corruption_types) == 0 or y_arr.size == 0:
+        metrics, _, _ = evaluate_probe_cv(
+            np.empty((0, 0), dtype=np.float64),
+            y_arr,
+            groups,
+            probe_name="surface_corruption_baseline",
+            model_type="linear",
+            n_splits=n_splits,
+            n_permutations=n_permutations,
+            n_bootstrap=n_bootstrap,
+            compute_mdl=False,
+            seed=seed,
+        )
+        return metrics
+
     enc = OneHotEncoder(sparse_output=False)
     X_surf = enc.fit_transform(np.asarray(corruption_types).reshape(-1, 1))
     metrics, _, _ = evaluate_probe_cv(
         X_surf,
-        y,
+        y_arr,
         groups,
         probe_name="surface_corruption_baseline",
         model_type="linear",

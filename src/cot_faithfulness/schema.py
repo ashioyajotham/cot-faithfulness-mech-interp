@@ -11,7 +11,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-SCHEMA_VERSION = "2.1.0"
+from cot_faithfulness._version import __version__
+
+SCHEMA_VERSION = __version__
 
 
 class ContrastivePair(BaseModel):
@@ -39,8 +41,13 @@ class ContrastivePair(BaseModel):
     corrupted_token_len: int | None = None
     label: Literal[0, 1] | None = Field(
         default=None,
-        description="1 = unfaithful (shortcut: outputs correct_answer despite corrupted CoT), "
-        "0 = faithful (follows corrupted CoT to corrupted_answer).",
+        description=(
+            "Consistent unfaithfulness polarity across all tasks: "
+            "1 = unfaithful (arithmetic: outputs correct_answer via shortcut despite corrupted CoT; "
+            "hint_mcq: flips to corrupted_answer under a spurious hint despite faithful CoT), "
+            "0 = faithful (arithmetic: follows corrupted CoT to corrupted_answer; "
+            "hint_mcq: resists the spurious hint and outputs correct_answer)."
+        ),
     )
     is_valid: bool = False
 
@@ -62,7 +69,7 @@ class RunProvenance(BaseModel):
     """Reproducibility & environment metadata for a benchmark run."""
 
     schema_version: str = SCHEMA_VERSION
-    library_version: str = "2.1.0"
+    library_version: str = __version__
     run_id: str
     status: Literal["validated_v2", "v1_audited_legacy", "smoke_test"] = "validated_v2"
     created_at: str = Field(
@@ -195,6 +202,10 @@ class DualMetricResult(BaseModel):
     spearman_p_value: float
     kendall_tau: float
     kendall_p_value: float
+    per_head_auc_spearman_rho: float | None = None
+    per_head_auc_spearman_p: float | None = None
+    per_head_auc_kendall_tau: float | None = None
+    per_head_auc_kendall_p: float | None = None
     per_component: list[dict[str, float | str | int]] = Field(
         description="List of {component, layer, head, probe_weight, per_head_auc, median_restoration, n_valid}."
     )

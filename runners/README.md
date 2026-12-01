@@ -16,7 +16,7 @@ This directory contains zero-hack GPU runners for executing **GlassChain** (`gla
 | `qwen25-7b-instruct` | `Qwen/Qwen2.5-7B-Instruct` | 7.62B | `A100-40GB` / `A100-80GB` | No |
 | `qwen25-math-7b-instruct` | `Qwen/Qwen2.5-Math-7B-Instruct` | 7.62B | `A100-40GB` / `A100-80GB` | No |
 
-`runners/modal_runner.py` automatically routes `<=3B` models to `L4` and `7B` models to `A100-40GB`, persists HuggingFace weights in the `glasschain-hf-cache` Modal Volume, persists output artifacts (`manifest.json` + `dataset.jsonl`) in the `glasschain-results` Modal Volume, validates every manifest with `cot-faith validate-manifest`, and downloads outputs locally.
+`runners/modal_runner.py` automatically routes `<=3B` models to `L4` and `7B` models to `A100-40GB`, persists HuggingFace weights in the `glasschain-hf-cache` Modal Volume, persists output artifacts (`manifest.json` + `dataset.jsonl`) in the `glasschain-results` Modal Volume, validates every manifest with `glasschain validate-manifest` (aliased as `cot-faith validate-manifest`), and downloads outputs locally.
 
 ---
 
@@ -25,7 +25,12 @@ This directory contains zero-hack GPU runners for executing **GlassChain** (`gla
 ### 1. Install Modal & Authenticate
 
 ```bash
+# From PyPI:
+pip install "glasschain[cloud]"
+
+# Or from a local clone:
 uv pip install -e ".[cloud]"
+
 modal setup
 ```
 
@@ -121,7 +126,13 @@ modal run runners/modal_runner.py \
 !python runners/colab_runner.py --model gemma2-2b-it --task arithmetic --n-pairs 500 --download
 ```
 
-`runners/colab_runner.py` installs `.[models]` automatically if missing, verifies CUDA + `bfloat16` support, executes `cot-faith run`, runs `cot-faith validate-manifest`, and prints instructions to load `manifest.json` into the GlassChain Explorer.
+`runners/colab_runner.py` installs `.[models]` automatically if missing, verifies CUDA + `bfloat16` support, executes `glasschain run` (`--out` writes `manifest.json` inside the run directory), runs `glasschain validate-manifest`, and prints instructions to load `manifest.json` into the GlassChain Explorer.
+
+You can also invoke the CLI directly on any GPU machine after `pip install "glasschain[models]"`:
+
+```bash
+glasschain run --model gemma2-2b-it --task arithmetic --n-pairs 500 --out results/gemma2_arith
+```
 
 ---
 
@@ -149,10 +160,10 @@ Open <https://ashioyajotham.github.io/cot-faithfulness-mech-interp/> and drag-an
 
 ### Option 2: Rebuild `web/public/data/benchmark_index.json`
 
-Combine multiple verified manifests into the static explorer index with `cot-faith compare`:
+Combine multiple verified manifests into the static explorer index with `glasschain compare` (or `cot-faith compare`):
 
 ```bash
-cot-faith compare \
+glasschain compare \
   results/modal/qwen25-1.5b-instruct/arithmetic_n500_s42/manifest.json \
   results/modal/qwen25-7b-instruct/arithmetic_n500_s42/manifest.json \
   results/modal/gemma2-2b-it/arithmetic_n500_s42/manifest.json \

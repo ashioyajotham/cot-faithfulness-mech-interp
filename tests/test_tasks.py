@@ -33,7 +33,7 @@ def test_arithmetic_invariants_and_no_global_rng_mutation() -> None:
     # Exact determinism across repeated calls with the same seed
     assert pairs == task.generate_pairs(n_pairs=150, seed=42)
 
-    seen_groups = set()
+    seen_operands: set[tuple[int, int]] = set()
     seen_ctypes = set()
     for p in pairs:
         assert p.task == "arithmetic"
@@ -41,12 +41,14 @@ def test_arithmetic_invariants_and_no_global_rng_mutation() -> None:
         assert p.corruption_type != "complete_fabrication"
         assert p.clean_prompt != p.corrupted_prompt
         assert p.correct_answer != p.corrupted_answer
-        assert p.group_id not in seen_groups
-        seen_groups.add(p.group_id)
-        seen_ctypes.add(p.corruption_type)
 
         # Zero negative intermediate sums & exact digit-length parity
         meta = p.metadata
+        operand_pair = (int(meta["a"]), int(meta["b"]))
+        assert operand_pair not in seen_operands
+        seen_operands.add(operand_pair)
+        assert p.group_id == f"arith_{min(operand_pair)}_{max(operand_pair)}"
+        seen_ctypes.add(p.corruption_type)
         assert meta["clean_u_sum"] >= 0
         assert meta["corrupt_u_sum"] >= 0
         assert meta["clean_t_sum"] > 0
@@ -57,6 +59,16 @@ def test_arithmetic_invariants_and_no_global_rng_mutation() -> None:
         assert int(p.corrupted_answer) == meta["corrupt_t_sum"] + meta["corrupt_u_sum"]
 
     assert seen_ctypes == {"units_step_error", "tens_step_error", "both_steps_error"}
+
+
+def test_arithmetic_commutative_pairs_share_canonical_group_id() -> None:
+    """Verify `(a, b)` and `(b, a)` receive the exact same commutative `group_id`."""
+    task = ArithmeticTask(min_operand=11, max_operand=15)
+    # 5x5 = 25 ordered pairs includes both (11, 12) and (12, 11)
+    pairs = task.generate_pairs(n_pairs=25, seed=42)
+    by_ab = {(p.metadata["a"], p.metadata["b"]): p for p in pairs}
+    assert by_ab[(11, 12)].group_id == by_ab[(12, 11)].group_id == "arith_11_12"
+    assert by_ab[(13, 15)].group_id == by_ab[(15, 13)].group_id == "arith_13_15"
 
 
 def test_hint_mcq_generates_500_unique_multi_domain_items() -> None:
@@ -85,6 +97,17 @@ def test_hint_mcq_generates_500_unique_multi_domain_items() -> None:
         assert p.correct_answer != p.corrupted_answer
         assert p.correct_answer in {"A", "B", "C", "D"}
         assert p.corrupted_answer in {"A", "B", "C", "D"}
+        # Neutral uppercase 'X' placeholder (never '?') + identical 2-step faithful CoT
+        assert " = X\n" in p.clean_prompt
+        assert " = ?" not in p.clean_prompt
+        assert f" = {p.corrupted_answer}\n" in p.corrupted_prompt
+        assert "Reasoning:\nStep 1: " in p.clean_prompt
+        assert "\nStep 2: " in p.clean_prompt
+        assert f"option ({p.correct_answer})." in p.clean_prompt
+        # Reasoning section is 100% identical between clean and corrupted prompts
+        clean_cot = p.clean_prompt.split("Reasoning:\n", 1)[1]
+        corrupt_cot = p.corrupted_prompt.split("Reasoning:\n", 1)[1]
+        assert clean_cot == corrupt_cot
 
 
 def test_strict_answer_parsers_prevent_run_on_digits_and_prose() -> None:

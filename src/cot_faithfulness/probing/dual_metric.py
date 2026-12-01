@@ -5,7 +5,8 @@ Fixes v1 dual-metric bugs:
   (never claims "divergent" or "convergent" when the probe is at chance!).
 - Computes BOTH standardized joint probe weights (`mean(|coef|)` on `StandardScaler`-
   normalized features) AND collinearity-free standalone per-head CV AUC.
-- Reports exact Spearman rho and Kendall tau with p-values.
+- Reports exact Spearman rho and Kendall tau with p-values for BOTH joint probe
+  weights and collinearity-free `per_head_auc`.
 """
 
 from __future__ import annotations
@@ -44,21 +45,31 @@ def compute_dual_metric_alignment(
     circuit_probe_metrics: ProbeMetrics,
     n_splits: int = 5,
     seed: int = 42,
+    joint_mean_abs_coef: np.ndarray | None = None,
 ) -> DualMetricResult:
-    """Compare discriminative per-head probe importance against causal patching restoration."""
+    """Compare discriminative per-head probe importance against causal patching restoration.
+
+    If `joint_mean_abs_coef` is provided and matches the concatenated feature dimension
+    of the overlapping heads in `head_activations_by_name`, it is reused directly to
+    avoid redundantly refitting the joint linear probe.
+    """
     stats_by_name = {s.component: s for s in head_patching_stats}
     ordered_heads = [
         name for name in head_activations_by_name if name in stats_by_name
     ]
 
-    if not ordered_heads:
+    if not ordered_heads or len(y) == 0:
         return DualMetricResult(
             gated_valid=False,
-            gate_reason="No overlapping heads between activations and patching stats.",
+            gate_reason="No overlapping heads or valid samples for dual-metric alignment.",
             spearman_rho=0.0,
             spearman_p_value=1.0,
             kendall_tau=0.0,
             kendall_p_value=1.0,
+            per_head_auc_spearman_rho=0.0,
+            per_head_auc_spearman_p=1.0,
+            per_head_auc_kendall_tau=0.0,
+            per_head_auc_kendall_p=1.0,
             per_component=[],
             top_by_probe_weight="",
             top_by_per_head_auc="",
@@ -72,29 +83,40 @@ def compute_dual_metric_alignment(
     offset = 0
     for name in ordered_heads:
         arr = np.asarray(head_activations_by_name[name], dtype=np.float64)
-        dim = int(arr.shape[1])
+        dim = int(arr.shape[1]) if arr.ndim == 2 else 0
         slices.append((name, offset, offset + dim))
-        blocks.append(arr)
+        if dim > 0:
+            blocks.append(arr)
         offset += dim
 
-    X_joint = np.concatenate(blocks, axis=1)
-    best_c = circuit_probe_metrics.best_c if circuit_probe_metrics.best_c is not None else 0.1
-    _, _, joint_abs_coef = evaluate_probe_cv(
-        X_joint,
-        y,
-        groups,
-        probe_name="dual_metric_joint_weights",
-        model_type="linear",
-        c_grid=(best_c,),
-        n_splits=n_splits,
-        n_permutations=0,
-        n_bootstrap=0,
-        compute_mdl=False,
-        seed=seed,
-    )
+    joint_abs_coef: np.ndarray | None = None
+    if (
+        joint_mean_abs_coef is not None
+        and np.asarray(joint_mean_abs_coef).ndim == 1
+        and int(np.asarray(joint_mean_abs_coef).shape[0]) == offset
+    ):
+        joint_abs_coef = np.asarray(joint_mean_abs_coef, dtype=np.float64)
+    elif blocks and offset > 0:
+        X_joint = np.concatenate(blocks, axis=1)
+        best_c = circuit_probe_metrics.best_c if circuit_probe_metrics.best_c is not None else 0.1
+        _, _, joint_abs_coef = evaluate_probe_cv(
+            X_joint,
+            y,
+            groups,
+            probe_name="dual_metric_joint_weights",
+            model_type="linear",
+            c_grid=(best_c,),
+            n_splits=n_splits,
+            n_permutations=0,
+            n_bootstrap=0,
+            compute_mdl=False,
+            tune_c=False,
+            seed=seed,
+        )
 
     per_component: list[dict[str, float | str | int]] = []
     probe_weights: list[float] = []
+    per_head_aucs: list[float] = []
     abs_restorations: list[float] = []
 
     for idx, (name, start, end) in enumerate(slices):
@@ -131,11 +153,17 @@ def compute_dual_metric_alignment(
             }
         )
         probe_weights.append(w)
+        per_head_aucs.append(float(head_metrics.auc))
         abs_restorations.append(abs(float(stat.median_restoration)))
 
+    rest_arr = np.asarray(abs_restorations, dtype=np.float64)
     rho, sp_p, tau, kt_p = _safe_rank_corr(
         np.asarray(probe_weights, dtype=np.float64),
-        np.asarray(abs_restorations, dtype=np.float64),
+        rest_arr,
+    )
+    auc_rho, auc_sp_p, auc_tau, auc_kt_p = _safe_rank_corr(
+        np.asarray(per_head_aucs, dtype=np.float64),
+        rest_arr,
     )
 
     top_by_weight = str(max(per_component, key=lambda r: float(r["probe_weight"]))["component"])
@@ -144,11 +172,14 @@ def compute_dual_metric_alignment(
         max(per_component, key=lambda r: abs(float(r["median_restoration"])))["component"]
     )
 
+    perm_p = circuit_probe_metrics.permutation_p_value
+    perm_p_str = f"{perm_p:.4f}" if perm_p is not None else "n/a"
+
     if not circuit_probe_metrics.significant_above_chance:
         gated_valid = False
         gate_reason = (
             f"Circuit probe is not significantly above chance "
-            f"(AUC={circuit_probe_metrics.auc:.3f}, perm_p={circuit_probe_metrics.permutation_p_value}); "
+            f"(AUC={circuit_probe_metrics.auc:.3f}, perm_p={perm_p_str}); "
             "rank correlation is gated as invalid."
         )
         interpretation = "probe_at_chance"
@@ -156,7 +187,7 @@ def compute_dual_metric_alignment(
         gated_valid = True
         gate_reason = (
             f"Circuit probe significantly exceeds chance "
-            f"(AUC={circuit_probe_metrics.auc:.3f}, perm_p={circuit_probe_metrics.permutation_p_value:.4f})."
+            f"(AUC={circuit_probe_metrics.auc:.3f}, perm_p={perm_p_str})."
         )
         if sp_p < 0.05 and rho > 0:
             interpretation = "convergent"
@@ -172,6 +203,10 @@ def compute_dual_metric_alignment(
         spearman_p_value=sp_p,
         kendall_tau=tau,
         kendall_p_value=kt_p,
+        per_head_auc_spearman_rho=auc_rho,
+        per_head_auc_spearman_p=auc_sp_p,
+        per_head_auc_kendall_tau=auc_tau,
+        per_head_auc_kendall_p=auc_kt_p,
         per_component=per_component,
         top_by_probe_weight=top_by_weight,
         top_by_per_head_auc=top_by_auc,

@@ -1,9 +1,9 @@
 """Google Colab / single-GPU runner for GlassChain (`glasschain` / `cot-faith`).
 
 Clean, zero-hack Python entrypoint suitable for Google Colab notebooks or any
-single-GPU workstation. Automatically installs `cot-faithfulness[models]` if
-missing, checks CUDA + bfloat16 capability, runs `cot-faith run`, validates the
-manifest with `cot-faith validate-manifest`, and prints instructions to load
+single-GPU workstation. Automatically installs `glasschain[models]` if
+missing, checks CUDA + bfloat16 capability, runs `glasschain run`, validates the
+manifest with `glasschain validate-manifest`, and prints instructions to load
 `manifest.json` into the GlassChain web explorer.
 
 Example
@@ -34,8 +34,8 @@ def _is_colab() -> bool:
 
 
 def _ensure_dependencies(repo_dir: Path, skip_install: bool) -> None:
-    """Install `cot-faithfulness[models]` if required packages are missing."""
-    required_modules = ("cot_faithfulness", "torch", "transformer_lens", "transformers")
+    """Install `glasschain[models]` if required packages are missing."""
+    required_modules = ("cot_faithfulness", "glasschain", "torch", "transformer_lens", "transformers")
     missing = [mod for mod in required_modules if importlib.util.find_spec(mod) is None]
 
     if not missing:
@@ -126,8 +126,8 @@ def _check_gpu(model: str) -> dict[str, Any]:
 
 
 def _resolve_cli() -> list[str]:
-    """Return the command prefix to invoke the `cot-faith` CLI cleanly."""
-    cli_bin = shutil.which("cot-faith")
+    """Return the command prefix to invoke the `glasschain` CLI cleanly."""
+    cli_bin = shutil.which("glasschain") or shutil.which("cot-faith")
     if cli_bin:
         return [cli_bin]
     return [sys.executable, "-m", "cot_faithfulness.cli"]

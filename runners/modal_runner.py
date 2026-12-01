@@ -132,7 +132,7 @@ def _execute_benchmark(
     n_pairs: int,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Run `cot-faith run`, validate the manifest, commit volumes, and return payloads."""
+    """Run `glasschain run`, validate the manifest, commit volumes, and return payloads."""
     if task not in SUPPORTED_TASKS:
         raise ValueError(f"Unsupported task {task!r}. Expected one of {SUPPORTED_TASKS}.")
 
@@ -141,7 +141,7 @@ def _execute_benchmark(
     volume_out_dir.mkdir(parents=True, exist_ok=True)
 
     run_cmd = [
-        "cot-faith",
+        "glasschain",
         "run",
         "--model",
         model,
@@ -162,7 +162,7 @@ def _execute_benchmark(
     if not manifest_path.exists():
         raise FileNotFoundError(f"Expected manifest not found at {manifest_path}")
 
-    validate_cmd = ["cot-faith", "validate-manifest", str(manifest_path)]
+    validate_cmd = ["glasschain", "validate-manifest", str(manifest_path)]
     print(f"[modal] Validating: {' '.join(validate_cmd)}", flush=True)
     subprocess.run(validate_cmd, check=True)
 
@@ -331,5 +331,5 @@ def main(
 
     manifest_args = " ".join(str(p) for p in saved_manifests)
     print("\nNext steps:")
-    print(f"  1. Compare & update web index:\n     cot-faith compare {manifest_args} --out web/public/data/benchmark_index.json")
+    print(f"  1. Compare & update web index:\n     glasschain compare {manifest_args} --output-index web/public/data/benchmark_index.json")
     print("  2. Or drag-and-drop any manifest.json into https://ashioyajotham.github.io/cot-faithfulness-mech-interp/")
