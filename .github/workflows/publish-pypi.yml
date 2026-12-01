@@ -1,0 +1,173 @@
+name: Publish GlassChain to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Package index target"
+        type: choice
+        default: testpypi
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Version, Lint & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Verify git tag matches pyproject.toml and _version.py
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          pyproject_ver = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          ver_match = re.search(
+              r'__version__\s*=\s*["\']([^"\']+)["\']',
+              Path("src/cot_faithfulness/_version.py").read_text(),
+          )
+          assert ver_match, "Could not parse __version__ from src/cot_faithfulness/_version.py"
+          code_ver = ver_match.group(1)
+
+          print(f"tag={tag}, pyproject={pyproject_ver}, _version.py={code_ver}")
+          assert tag == pyproject_ver == code_ver, (
+              f"Version mismatch: tag v{tag} != pyproject.toml ({pyproject_ver}) "
+              f"or _version.py ({code_ver})"
+          )
+          PY
+
+      - name: Install package with dev extras
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check src/ tests/ scripts/ runners/
+
+      - name: Run full test suite
+        run: pytest tests/ -v -W error
+
+  build:
+    name: Build & Smoke-Test Distributions
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build sdist and wheel
+        run: uv build --out-dir dist
+
+      - name: Check distribution metadata with twine
+        run: uvx twine check --strict dist/*
+
+      - name: Verify isolated wheel install & CLI entrypoints
+        run: |
+          uv venv /tmp/wheel-smoke --python 3.12
+          uv pip install --python /tmp/wheel-smoke/bin/python dist/*.whl
+          /tmp/wheel-smoke/bin/python -c "import glasschain, cot_faithfulness; assert glasschain.__version__ == cot_faithfulness.__version__; print('Verified wheel:', glasschain.__version__)"
+          /tmp/wheel-smoke/bin/glasschain --no-banner list-models
+          /tmp/wheel-smoke/bin/cot-faith --no-banner list-tasks
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: glasschain-dist
+          path: dist/
+
+  publish-testpypi:
+    name: Publish to TestPyPI (OIDC)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/glasschain
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: glasschain-dist
+          path: dist/
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC)
+    runs-on: ubuntu-latest
+    needs: build
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    environment:
+      name: pypi
+      url: https://pypi.org/p/glasschain
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: glasschain-dist
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: publish-pypi
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: glasschain-dist
+          path: dist/
+
+      - name: Create GitHub Release with wheel & sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "GlassChain ${GITHUB_REF_NAME}" \
+            --generate-notes
