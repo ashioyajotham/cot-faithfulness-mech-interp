@@ -235,3 +235,10 @@ environment.lock.yml
 # HuggingFace cache
 .cache/
 transformers_cache/
+
+# Web platform (GlassChain)
+node_modules/
+web/dist/
+web/.vite/
+.ruff_cache/
+

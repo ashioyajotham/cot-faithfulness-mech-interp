@@ -1,0 +1,151 @@
+name: Validate Community Submissions
+
+on:
+  pull_request:
+    paths:
+      - "submissions/**/*.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Manifest Submissions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install cot-faithfulness (lightweight CPU package)
+        run: uv pip install --system -e "."
+
+      - name: Identify submission manifests to validate
+        id: changed
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin "${{ github.base_ref }}" --depth=1 || true
+            mapfile -t FILES < <(git diff --name-only --diff-filter=AM "origin/${{ github.base_ref }}...HEAD" -- 'submissions/**/*.json')
+          else
+            mapfile -t FILES < <(find submissions -type f -name '*.json' 2>/dev/null | sort)
+          fi
+
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No submission JSON files found to validate."
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          printf '%s\n' "${FILES[@]}" > /tmp/submission_files.txt
+          echo "has_files=true" >> "$GITHUB_OUTPUT"
+          echo "Manifests queued for validation:"
+          cat /tmp/submission_files.txt
+
+      - name: Run CLI manifest validator
+        if: steps.changed.outputs.has_files == 'true'
+        shell: bash
+        run: |
+          while IFS= read -r manifest_file; do
+            echo "::group::cot-faith validate-manifest ${manifest_file}"
+            cot-faith validate-manifest "${manifest_file}"
+            echo "::endgroup::"
+          done < /tmp/submission_files.txt
+
+      - name: Enforce schema, rigor checklist, and contrastive prompt invariants
+        if: steps.changed.outputs.has_files == 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          from cot_faithfulness.schema import BenchmarkManifest
+
+          manifest_paths = [
+              Path(line.strip())
+              for line in Path("/tmp/submission_files.txt").read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+
+          errors: list[str] = []
+          summary_rows: list[str] = [
+              "### GlassChain Submission Validation Report",
+              "",
+              "| File | Model | Task | Status | Valid Pairs | Unfaithful Rate | Circuit AUC | Best Flip Rate | Rigor |",
+              "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+          ]
+
+          for path in manifest_paths:
+              try:
+                  manifest = BenchmarkManifest.model_validate_json(path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  errors.append(f"{path}: Pydantic BenchmarkManifest validation failed: {exc}")
+                  continue
+
+              file_errors: list[str] = []
+
+              # 1. Verify every rigor checklist flag is True
+              rigor_dict = manifest.rigor.model_dump()
+              failed_rigor = [k for k, v in rigor_dict.items() if v is not True]
+              if failed_rigor:
+                  file_errors.append(
+                      f"{path}: rigor checklist flags failed (must all be true): {', '.join(failed_rigor)}"
+                  )
+
+              # 2. Verify patching uniform head n_valid invariant
+              if not manifest.patching.uniform_head_n_valid:
+                  file_errors.append(f"{path}: patching.uniform_head_n_valid must be true")
+
+              # 3. Verify no identical clean/corrupted prompts or answers in sample_traces
+              for trace in manifest.sample_traces:
+                  if trace.clean_prompt.strip() == trace.corrupted_prompt.strip():
+                      file_errors.append(
+                          f"{path}: sample trace {trace.pair_id} has identical clean_prompt and corrupted_prompt"
+                      )
+                  if trace.correct_answer.strip() == trace.corrupted_answer.strip():
+                      file_errors.append(
+                          f"{path}: sample trace {trace.pair_id} has identical correct_answer and corrupted_answer"
+                      )
+
+              # 4. Verify deterministic greedy decoding metadata matches rigor
+              if manifest.provenance.do_sample or manifest.provenance.temperature != 0.0:
+                  file_errors.append(
+                      f"{path}: provenance must use greedy decoding (do_sample=false, temperature=0.0)"
+                  )
+
+              rigor_badge = "PASS" if not file_errors else "FAIL"
+              summary_rows.append(
+                  f"| `{path}` | `{manifest.provenance.model_key}` | `{manifest.provenance.task}` "
+                  f"| `{manifest.provenance.status}` | {manifest.dataset.n_valid} "
+                  f"| {manifest.dataset.unfaithful_rate:.3f} "
+                  f"| {manifest.probing.circuit_linear.auc:.3f} "
+                  f"| {manifest.intervention.best_flip_rate:.3f} | {rigor_badge} |"
+              )
+              errors.extend(file_errors)
+
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(summary_rows) + "\n")
+
+          if errors:
+              print("Submission validation failed:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"All {len(manifest_paths)} submission manifest(s) passed schema, rigor, and prompt checks.")
+          PY

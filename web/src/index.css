@@ -1,0 +1,167 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Google Sans', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+    /* Warm Archival Light Theme (Default) */
+    --bg-canvas: #F7F6F2;
+    --bg-surface: #FFFFFF;
+    --bg-subtle: #EFEDE7;
+    --bg-elevated: #FFFFFF;
+
+    --border-hairline: #E3DFD6;
+    --border-strong: #CCC6B8;
+
+    --ink-primary: #141715;
+    --ink-secondary: #4A524D;
+    --ink-muted: #757D77;
+
+    /* Faithful / CoT-Following / Verified — Botanical Emerald */
+    --faithful: #0F766E;
+    --faithful-strong: #15803D;
+    --faithful-tint: #E7F5F2;
+    --faithful-border: #B5DDD5;
+    --faithful-ink: #0B534D;
+
+    /* Hidden Shortcut / Caution — Warm Burnt Amber */
+    --shortcut: #B45309;
+    --shortcut-strong: #C2410C;
+    --shortcut-tint: #FEF3C7;
+    --shortcut-border: #F2CD7E;
+    --shortcut-ink: #7C3508;
+
+    /* Restrained Crimson — Critical Invalidation Only */
+    --crimson: #BE123C;
+    --crimson-tint: #FFF1F2;
+    --crimson-border: #FECDD3;
+    --crimson-ink: #881337;
+
+    /* Code block & heatmap neutral */
+    --code-bg: #141916;
+    --code-ink: #E8EFEA;
+    --heatmap-zero: #F4F2EC;
+    --heatmap-empty: #EFECE5;
+    --gridline: #E6E2D8;
+
+    --shadow-card: 0 1px 2px rgba(20, 23, 21, 0.04);
+    --shadow-popover: 0 12px 28px -6px rgba(20, 23, 21, 0.14), 0 4px 10px -4px rgba(20, 23, 21, 0.08);
+  }
+
+  [data-theme="dark"] {
+    /* Obsidian Terminal Dark Theme */
+    --bg-canvas: #0A0D0B;
+    --bg-surface: #111613;
+    --bg-subtle: #171E1A;
+    --bg-elevated: #1A221D;
+
+    --border-hairline: #222C26;
+    --border-strong: #324138;
+
+    --ink-primary: #EEF2EE;
+    --ink-secondary: #A4B0A8;
+    --ink-muted: #6D7B72;
+
+    /* Faithful — Phosphor Emerald */
+    --faithful: #34D399;
+    --faithful-strong: #10B981;
+    --faithful-tint: rgba(52, 211, 153, 0.12);
+    --faithful-border: rgba(52, 211, 153, 0.3);
+    --faithful-ink: #6EE7B7;
+
+    /* Shortcut — Warm Amber */
+    --shortcut: #FBBF24;
+    --shortcut-strong: #F59E0B;
+    --shortcut-tint: rgba(251, 191, 36, 0.12);
+    --shortcut-border: rgba(251, 191, 36, 0.3);
+    --shortcut-ink: #FDE68A;
+
+    /* Crimson */
+    --crimson: #FB7185;
+    --crimson-tint: rgba(251, 113, 133, 0.12);
+    --crimson-border: rgba(251, 113, 133, 0.3);
+    --crimson-ink: #FDA4AF;
+
+    --code-bg: #080B09;
+    --code-ink: #E5ECE7;
+    --heatmap-zero: #1B231E;
+    --heatmap-empty: #131915;
+    --gridline: #243029;
+
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-popover: 0 16px 34px -6px rgba(0, 0, 0, 0.65), 0 4px 12px -4px rgba(0, 0, 0, 0.45);
+  }
+
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    transition: background-color 180ms ease, color 180ms ease;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  ::selection {
+    background-color: var(--faithful-tint);
+    color: var(--faithful-ink);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Editorial card surface helper */
+.gc-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+.gc-subtle {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+/* Gentle animated dash for interactive schematic */
+@keyframes gc-dash-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.gc-dash-animate {
+  animation: gc-dash-flow 1.4s linear infinite;
+}
+
+/* Subtle archival scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}

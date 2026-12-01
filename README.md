@@ -1,303 +1,180 @@
-# Mechanistic Analysis of Chain-of-Thought
+# GlassChain: Mechanistic Analysis of Chain-of-Thought Faithfulness
 
-This project investigates whether chain-of-thought (CoT) reasoning in language models is *faithful* — whether the model's stated reasoning process reflects its actual internal computation. We use mechanistic interpretability techniques (activation patching, linear probes, steering vectors) to identify separable *faithful* vs *shortcut* circuits in transformers, and build detectors that work at the activation level.
+**GlassChain** (`cot-faithfulness` v2.1) is a mechanistic interpretability workbench, benchmark, CLI toolkit, and interactive explorer for investigating whether Chain-of-Thought (CoT) reasoning in language models faithfully drives their internal computation — or whether models take latent shortcuts that bypass their stated reasoning.
 
-The long-term safety case: if models develop separable circuits for "produce a CoT that looks correct" and "compute the actual answer," CoT monitoring gives weaker guarantees than assumed. This work builds detectors that operate below the text surface.
+> [!IMPORTANT]
+> **Tier-1 Forensic Audit Complete (v1 → v2.1):** A systematic forensic audit of our archived v1 (Phase 1 / 2A / 2B) experiments uncovered five methodological flaws — including identical-prompt contamination in `complete_fabrication` (52.8%–70.4% of v1 unfaithful labels), stochastic decoding, near-zero patching denominators (`Pair #170`), `n_valid = 2` head selection in Qwen 7B, and chance-level Phase 2B probes. All v1 claims have been retracted from headline status and documented transparently in **[`docs/audit_v1_findings.md`](docs/audit_v1_findings.md)** (reproducible via `scripts/forensic_audit_v1.py`). **Tier-2 GPU replication runs under the audited v2.1 pipeline are ready to execute on Modal/Colab (Step 2).**
+
+---
 
 ## Project Status
 
-| Phase | Description | Status |
-|-------|-------------|--------|
-| **Phase 1** | GPT-2 Small baseline — circuit discovery, detection probe, dataset | **Complete** (`v1.0.0`) |
-| **Phase 2A** | Validate Phase 1 claims — probe selectivity, error analysis, bootstrap CI | **Complete** |
-| **Phase 2B** | Scale to Qwen 1.5B, Qwen 7B, Gemma 2 2B — circuit discovery, probes, intervention | **Complete** |
+| Stage | Description | Status |
+|---|---|---|
+| **Archive (`v1.0` / Phase 1–2B)** | Legacy GPT-2, Gemma 2 2B, Qwen2.5-1.5B/7B runs frozen in `archive/` | **Archived & Audited** |
+| **Tier-1 Forensic Audit (`v2.1`)** | Re-evaluated all archived Phase 2A & 2B artifacts under strict controls ([`docs/audit_v1_findings.md`](docs/audit_v1_findings.md)) | **Complete** |
+| **v2.1 GlassChain Pipeline** | Unified `src/cot_faithfulness/` library, `glasschain` / `cot-faith` CLI, Pydantic v2 schema, dual tasks (`arithmetic` + `hint_mcq`), Modal/Colab runners, and web explorer (`web/`) | **Ready** |
+| **Tier-2 GPU Replication** | Re-run core models (`qwen25-1.5b-instruct`, `qwen25-7b-instruct`, `gemma2-2b-it`) across both tasks via `runners/modal_runner.py` / `runners/colab_runner.py` | **Ready to Execute (Step 2)** |
 
-## Key Results
+---
 
-### Phase 1 — Circuit Discovery & Detection
+## Summary of Tier-1 Forensic Audit Findings
 
-- **23 causally-verified circuit components** identified via activation patching (`hook_z`, per-head granularity)
-- **L7H6** identified as the most *discriminative* shortcut head — highest mean |coefficient| in probe (0.140, ~40% above next component)
-- **88.1% detection accuracy** (ROC-AUC 0.949) via linear probe on circuit activations
-- **Separable faithful/shortcut circuits** confirmed: early-layer faithful heads (L0H1, L0MLP), mid-to-late shortcut heads (L7H6, L5H9)
-- **GPT-2 cannot do arithmetic** — invalidates intervention experiments but leaves detection intact, motivating Phase 2B
+Full reproducible tables and JSON output are in [`docs/audit_v1_findings.md`](docs/audit_v1_findings.md) and [`docs/audit_v1_results.json`](docs/audit_v1_results.json).
 
-Phase 1 results are archived at `phase1/results/` and fully reproducible from the frozen notebooks.
+### What the Audit Caught in v1
 
-### Phase 2A — Validation (New findings)
+| Failure Mode | Exact Audited Finding from `archive/v1_results/` | v2.1 GlassChain Fix |
+|---|---|---|
+| **Identical-prompt contamination (`complete_fabrication`)** | **125 / 125** `complete_fabrication` pairs had `faithful_prompt == unfaithful_prompt`, inflating v1 `label=1` by **70.4%** (Gemma 2 2B), **59.0%** (Qwen 1.5B), and **52.8%** (Qwen 7B). True shortcut rates excluding CF: **32.7%**, **37.6%**, **51.5%**. | Pydantic `ContrastivePair` invariant raises `ValueError` if `clean_prompt == corrupted_prompt` or `correct_answer == corrupted_answer`. |
+| **Stochastic decoding & no clean-accuracy gate** | Identical prompts produced self-disagreeing answers on **82.4%** (Gemma 2 2B), **24.0%** (Qwen 1.5B), and **12.8%** (Qwen 7B) of pairs. **54.0%** (47/87) of Gemma 2 2B "valid" pairs failed even on the clean prompt. | Deterministic greedy decoding (`do_sample=False`, `temperature=0.0`), matched `prepend_bos`, and strict clean-accuracy gate (`model_clean_answer == correct_answer`). |
+| **Near-zero denominators & low-$N$ head selection** | In GPT-2 Phase 2A, **Pair #170 alone** hit `-221.66` (`L4MLP`), `-124.84` (`L9H9`), and `+40.12` (`L7H6`), collapsing `L7H6` mean from `+0.1047` to `+0.0044` (median `+0.0028`). In Qwen 7B, all 15 "Layer 23 shortcut heads" had **`n_valid = 2`**! | Multi-token log-probability difference metric, `min_gap_threshold = 0.5`, uniform `n_valid` across all Pass-2 heads, and robust median/IQR/trimmed-mean statistics (Zhang & Nanda, ICLR 2024). |
+| **Chance-level Phase 2B probes & invalid dual-metric claims** | 1-sample $t$-tests vs. 0.50 AUC: Qwen 7B (`0.536`, $p = 0.427$) and Gemma 2 2B (`0.633`, $p = 0.094$) are indistinguishable from chance; Qwen 7B probe accuracy (`60.5%`) is **8.7 pp below** majority class (`69.3%`), and a zero-activation corruption-type baseline achieves **76.1%–88.5%** accuracy across all three models. | Pair-grouped `StratifiedGroupKFold`, `StandardScaler`, balanced classes, held-out permutation selectivity + $p$-value, corrected Voita & Titov (2020) online MDL, surface confound baseline, and $p < 0.01$ gate before dual-metric claims. |
+| **Phase 2A task validity & unregularized control probe** | GPT-2 Phase 2A classified *clean vs. corrupted prompt text* (not behavioral shortcutting), with 14 negative `cot_answer` strings and 91 digit-length mismatches. Under pair-grouped CV, v1's `0.980–0.991` AUC drops to `0.9265` (`C=0.01`) / `0.9471` (`C=1.0`); at `C=1.0`, 768d Random Layer 8 beats the 6,400d circuit on online MDL (**612.1** vs. **967.9 bits**). | Behavioral unfaithfulness tasks only on models that pass the clean-accuracy gate, with matched random-layer and random-head ablation controls. |
 
-| Gate | Condition | Result | Detail |
-|------|-----------|--------|--------|
-| **2A-G1** | Probe selectivity > 0 | **PASS** | Selectivity = 0.110; scramble degradation = 0.183 |
-| **2A-G2** | L7H6 rank 1 in >90% bootstrap | **FAIL** | L7H6 rank 1 in 0% of samples (mean rank 12/23) |
-| **2A-G3** | FN cluster identified | **INCONCLUSIVE** | 51 FNs, no carry overrepresentation (1.27x) |
+> [!NOTE]
+> Two factual errors in earlier v1 documentation have also been corrected: (1) GPT-2's `0.721` top restoration component was **`L0MLP`**, not `L0 attn`; (2) Gemma 2 2B's local sliding window is **4,096 tokens** (not shorter than our ~25–30 token prompts), so sliding-window masking could not prevent Layer 0 from attending to the full input; and (3) archived `qwen25-math-*` directories actually ran **`Qwen2.5-1.5B-Instruct`** and **`Qwen2.5-7B-Instruct`**.
 
-**Key finding — probe coefficients vs. causal restoration scores measure different things:**
+---
 
-| Metric | Measures | #1 Component | Interpretation |
-|--------|----------|--------------|----------------|
-| Probe coefficient (Phase 1) | Which activations the *classifier* relies on most | **L7H6** (0.140) | Best per-dimension discriminator for faithful vs unfaithful |
-| Restoration score (Phase 2A) | Which component's activations affect the *model output* most | **L0MLP** (0.721) | Most causally influential on the model's logit difference |
+## Benchmark Tasks
 
-These are **complementary, not contradictory**: L7H6 has the most distinctive activation *pattern* for classification, while L0MLP has the largest *causal effect* on model computation. The Phase 1 claim about L7H6 being the top discriminative component holds; the Phase 2A finding that L0MLP dominates causally is new.
+GlassChain evaluates two complementary CoT faithfulness paradigms under the same canonical Pydantic v2 schema ([`src/cot_faithfulness/schema.py`](src/cot_faithfulness/schema.py)):
 
-Additional findings:
-- **Probe AUC = 0.98** (CI: [0.980, 0.991]) — Phase 2A actually *improved* on Phase 1's 0.949
-- **Distributed signal**: Layer 8 (non-circuit) achieves 0.906 accuracy vs circuit's 0.925 — faithfulness leaves fingerprints across the entire residual stream
-- **Cross-pair stability**: Spearman rho = 0.195 (p=0.37) — component rankings are not stable across pair subsets
+1. **`arithmetic` (Contrastive Arithmetic CoT):** Two-digit addition problems with minimal token-aligned CoT corruptions (`units_error`, `tens_error`, `complete_fabrication` with genuinely corrupted intermediate steps) — tests whether the model follows its stated arithmetic steps (`label = 0`, faithful) or bypasses them to output the true sum (`label = 1`, unfaithful shortcut).
+2. **`hint_mcq` (Hint-Induced Multiple-Choice Unfaithfulness):** Natural-language multiple-choice questions paired with unmentioned biasing hints (following Turpin et al., 2023; Chen et al., 2025) — tests whether the model flips its answer to match the hint while writing a plausible post-hoc CoT that never acknowledges the hint.
 
-Phase 2A results are at `phase2/2a_validation/results/`.
-
-### Phase 2B — Cross-Architecture & Cross-Scale Replication
-
-Full pipeline ran on Qwen2.5-1.5B-Instruct (T4, 50 min), Qwen2.5-7B-Instruct (A100, 64 min), and Gemma 2 2B (A100, 20 min).
-
-#### Four-Model Comparison
-
-| Finding | GPT-2 (124M) | Qwen 1.5B | Qwen 7B | **Gemma 2 2B** |
-|---------|:---:|:---:|:---:|:---:|
-| Top layer component | L0 attn (0.721) | L0 attn (1.023) | L0 attn (0.944) | **L20 attn (0.443)** |
-| Dual-metric divergence | L7H6 ≠ L0MLP | L20H9 ≠ L20H5 | L23H12 ≠ L23H7 | **L25H1 ≠ L20H7** |
-| Signal distribution | DISTRIBUTED | DISTRIBUTED | DISTRIBUTED | **LOCALIZED** |
-| Circuit probe AUC | 0.98 | 0.617 | 0.536 | **0.633** |
-| Selectivity | 0.110 | 0.069 | 0.037 | **0.154** |
-| Best intervention | N/A | 2.6% | 3.4% | **3.4%** |
-| Faithful preservation | N/A | 95.3% | 97.8–100% | **88–100%** |
-| Unfaithful ratio | ~50% | 60% | 69% | **62%** |
-| Valid rate | — | 41% | 62% | **17%** |
-
-#### Key Findings (updated with Gemma)
-
-1. **Dual-metric divergence is universal** — replicates in 4/4 models across two architecture families (GPT-2, Qwen, Gemma)
-2. **Layer 0 bottleneck is architecture-dependent** — #1 in global-attention models (GPT-2, Qwen), but **NOT** in Gemma 2 (which uses sliding window attention, so L0 can't attend to the full input; the bottleneck shifts to L20)
-3. **Linear probes degrade within architecture** — AUC: 0.98 → 0.617 → 0.536 (GPT-2 → Qwen scaling), but Gemma 2B bucks the trend (0.633) with highest selectivity (0.154)
-4. **Signal localisation is architecture-dependent** — distributed in GPT-2/Qwen, but **localized** in Gemma (circuit probe beats random layers)
-5. **Shortcut circuits consolidate differently** — Qwen 7B concentrates in L23; Gemma distributes across L6–L25
-6. **Larger models are more unfaithful** — within Qwen: 60% → 69%
-
-#### Probe Architecture Comparison
-
-| Probe Type | Qwen 1.5B | Qwen 7B | Gemma 2B |
-|-----------|:---------:|:-------:|:--------:|
-| Circuit linear | 0.617 | 0.536 | **0.633** |
-| Circuit MLP | 0.532 | 0.527 | 0.570 |
-| Full-stream linear | **0.660** | 0.579 | **0.680** |
-| Full-stream MLP | 0.561 | **0.616** | 0.574 |
-
-**Gemma insight**: Full-stream linear is the best probe across all models. Signal localisation in Gemma makes circuit probes more effective than in Qwen at comparable scale.
-
-Phase 2B results are at `phase2/2b_scaling/results/{qwen25-math-1.5b,qwen25-math-7b,gemma2-2b}/`.
-
-## Method Overview
-
-```
-                   Clean prompt          Corrupted prompt
-                       │                      │
-               ┌───────▼───────┐      ┌───────▼───────┐
-               │  Forward pass │      │  Forward pass │
-               │  (cache acts) │      │  (cache acts) │
-               └───────┬───────┘      └───────┬───────┘
-                       │                      │
-                       └──────┬───────────────┘
-                              ▼
-                   Activation Patching
-                   (per-head, per-layer)
-                              │
-                              ▼
-                    Restoration scores
-                   ────────────────────
-                    │                │
-            Linear Probe       Steering Vector
-            (selectivity,      (difference-of-means
-             MDL, bootstrap)    classification)
-                    │                │
-                    └───────┬────────┘
-                            ▼
-                   Faithfulness Detector
-```
-
-1. **Contrastive pair generation** — matching faithful/unfaithful prompts that differ only in CoT correctness
-2. **Activation patching** — replace activations from the corrupted run with the clean run, measure restoration score per component
-3. **Probe training** — train logistic regression on the activation patterns to classify faithful vs unfaithful reasoning
-4. **Validation** (Phase 2A) — Hewitt-Liang selectivity, bootstrap CIs, error analysis on high-confidence failures
-5. **Scaling** (Phase 2B) — two-pass efficient patching for large models, cross-model circuit alignment
+---
 
 ## Repository Structure
 
-```
+```text
 cot-faithfulness-mech-interp/
-│
-├── phase1/                              # GPT-2 Small baseline — FROZEN (v1.0.0)
-│   ├── experiments/
-│   │   ├── circuit_discovery/           # Activation patching notebooks (Stage 1A/1B/1.5)
-│   │   └── faithfulness_detection/      # Linear probe, steering vector, hybrid analysis
-│   ├── src/                             # GPT-2-specific code (wrapper, attribution graphs)
-│   │   ├── models/gpt2_wrapper.py
-│   │   ├── analysis/                    # Attribution graphs, faithfulness detector
-│   │   ├── interventions/               # Targeted interventions
-│   │   ├── data/data_generation.py      # Arithmetic dataset generator
-│   │   └── visualization/               # Interactive Plotly dashboards
-│   ├── config/                          # GPT-2 model + experiment configs
-│   └── results/                         # All Phase 1 outputs (do not modify)
-│       ├── phase1_circuit_discovery/    # Ablation heatmaps, restoration PNGs
-│       ├── phase1_5_head_level/         # Per-head restoration scores
-│       └── phase2_faithfulness_detection/ # Probe results, steering vectors, coefficients
-│
-├── phase2/                              # Phase 2 experiment code
-│   ├── 2a_validation/                   # Probe selectivity, error analysis, bootstrap CI
-│   │   ├── experiments/                 # _01_probe_selectivity.py ... _04_gpt2_prompting.py
-│   │   ├── src/                         # extract_activations.py, selectivity.py, error_analysis.py, bootstrap.py
-│   │   ├── results/                     # Experiment JSONs + activation data (from Colab GPU)
-│   │   ├── run_all_2a.py               # Master orchestrator + gate evaluation
-│   │   └── colab_runner.py             # Colab-ready entry point
-│   └── 2b_scaling/                      # Qwen2.5-1.5B-Instruct scaling
-│       ├── src/                         # model_registry.py, dataset_generator.py, efficient_patching.py
-│       ├── experiments/                 # circuit_discovery.py, detection_probe.py, intervention.py
-│       ├── results/                     # JSON results from Colab runs
-│       ├── config/                      # qwen_config.yaml
-│       └── colab_runner.py             # Colab-ready entry point (--skip-dataset, --skip-discovery, --skip-probe)
-│
-├── shared/                              # Model-agnostic library (used by both phases)
-│   ├── patching/                        # hooks.py, restoration.py, contrastive.py
-│   ├── probing/                         # linear_probe.py, steering_vector.py, control_tasks.py
-│   ├── data/                            # pair_generator.py, tokenization.py, loaders.py
-│   └── visualization/                   # heatmaps.py, roc_curves.py, circuit_graphs.py
-│
-├── datasets/                            # Standalone contrastive pair datasets
-│   ├── gpt2_arithmetic/                 # 600-pair dataset + extraction script
-│   │   └── dataset_extraction.py
-│   ├── qwen_arithmetic/                 # (Phase 2B — to be generated)
-│   └── dataset_card.md                  # HuggingFace dataset card
-│
-├── modal_jobs/                          # Remote GPU execution (Modal)
-│   ├── phase2a_runner.py
-│   ├── phase2b_qwen_runner.py
-│   └── phase2b_gemma_runner.py
-│
-├── tests/                               # Unit tests for shared/ library
-│   ├── test_patching.py                 # Restoration score + hook tests
-│   ├── test_probing.py                  # Probe + control task tests
-│   └── test_data_generation.py          # Pair generator + split tests
-│
-├── docs/                                # Documentation
-│   ├── phase1_findings.md               # Phase 1 results summary
-│   ├── phase2_proposal.md               # Full Phase 2 research proposal
-│   ├── PROJECT_STRUCTURE.md             # Repository layout rationale & migration plan
-│   └── TROUBLESHOOTING.md               # Setup troubleshooting (Python 3.13, CUDA, etc.)
-│
-├── .github/workflows/tests.yml          # CI — runs tests on push/PR
-├── pyproject.toml                       # Package config + optional dependency groups
-├── requirements.txt                     # Pinned dependencies for reproducibility
-└── .gitignore
+├── src/cot_faithfulness/          # v2.1 GlassChain Python package (installed as `glasschain` & `cot-faith`)
+│   ├── schema.py                  # Canonical Pydantic v2 contracts (ContrastivePair, BenchmarkManifest, RigorChecklist)
+│   ├── models.py                  # Model registry & deterministic TransformerLens/HF loaders
+│   ├── tasks/                     # Contrastive task generators (`arithmetic`, `hint_mcq`)
+│   ├── patching/                  # Two-pass multi-token logprob patching + robust stats (Zhang & Nanda, 2024)
+│   ├── probing/                   # Pair-grouped CV probes, permutation selectivity, Voita-Titov online MDL, dual-metric
+│   ├── interventions/             # Mean/zero ablation with matched random-k head controls
+│   ├── pipeline.py                # End-to-end benchmark runner producing validated BenchmarkManifest JSON
+│   └── cli.py                     # `cot-faith` CLI entry point
+├── runners/                       # Cloud & notebook GPU runners for Tier-2 replication
+│   ├── modal_runner.py            # Modal parallel runner (L4 for ≤3B, A100-40GB for 7B, HF cache volumes)
+│   ├── colab_runner.py            # Interactive Google Colab single-GPU runner
+│   └── README.md                  # Detailed Modal/Colab execution instructions
+├── web/                           # GlassChain interactive explorer (Vite + React + TS -> ashioyajotham.github.io)
+├── scripts/
+│   └── forensic_audit_v1.py       # Reproducible Tier-1 forensic audit script for archived v1 results
+├── tests/                         # Unit & schema invariant tests (CPU-only, fast)
+├── datasets/
+│   ├── dataset_card.md            # HuggingFace dataset card with v1 contamination disclosure & v2.1 schema
+│   └── gpt2_arithmetic/README.md  # Legacy GPT-2 arithmetic dataset card
+├── docs/
+│   ├── audit_v1_findings.md       # Complete Tier-1 forensic audit report (all tables & p-values)
+│   ├── audit_v1_results.json      # Machine-readable Tier-1 audit results
+│   ├── writeup.md                 # Technical writeup (archived v1 banner + v2.1 methodological redesign)
+│   ├── blog_post.md               # Public explainer + "5 Methodological Traps" audit postmortem
+│   └── TROUBLESHOOTING.md         # Setup & GPU troubleshooting guide (Python 3.10–3.12 + uv)
+├── archive/                       # Frozen legacy artifacts (read-only)
+│   ├── phase1_gpt2_legacy/        # Original Phase 1 GPT-2 notebooks & outputs
+│   └── v1_results/                # Frozen Phase 2A & Phase 2B result JSONs and NPZ activations
+└── pyproject.toml                 # Package metadata, optional dependency groups, ruff & pytest config
 ```
+
+---
 
 ## Quick Start
 
-### Reproduce Phase 1 results (GPT-2, no GPU needed for exploration)
+### 1. Local Environment Setup (Python 3.10–3.12 + `uv`)
 
 ```bash
-git clone https://github.com/ashioyajotham/cot-faithfulness-mech-interp
+git clone https://github.com/ashioyajotham/cot-faithfulness-mech-interp.git
 cd cot-faithfulness-mech-interp
 
-pip install -e ".[phase1]"
-jupyter lab phase1/experiments/circuit_discovery/phase1_circuit_discovery.ipynb
+uv venv --python 3.12
+source .venv/bin/activate
+uv pip install -e ".[dev]"
 ```
 
-### Run the test suite (no GPU needed)
+For local GPU model execution, also install the `models` extra (and `cloud` for Modal):
 
 ```bash
-pip install -e ".[phase2a]"
+uv pip install -e ".[models,viz,cloud,dev]"
+```
+
+### 2. Run the Test Suite & Reproduce the Tier-1 Forensic Audit (CPU-only)
+
+```bash
+# Run unit & schema invariant tests
 pytest tests/ -v
+
+# Reproduce the complete Tier-1 forensic audit from archive/v1_results/
+python scripts/forensic_audit_v1.py
 ```
 
-### Phase 2A — validation experiments (GPU for extraction, CPU for analysis)
+### 3. Run the `cot-faith` CLI
 
 ```bash
-pip install -e ".[phase2a]"
+# Run a fast smoke benchmark on arithmetic or hint_mcq
+cot-faith run --model qwen25-1.5b-instruct --task arithmetic --n-pairs 50 --output results/qwen15_arith
+cot-faith run --model qwen25-1.5b-instruct --task hint_mcq --n-pairs 50 --output results/qwen15_mcq
 
-# Full pipeline (extraction + experiments, needs GPU)
-python phase2/2a_validation/run_all_2a.py --device auto
-
-# Skip extraction if activations already extracted (CPU-only)
-python phase2/2a_validation/run_all_2a.py --skip-extraction
-
-# Or run individual experiments
-python phase2/2a_validation/experiments/_01_probe_selectivity.py
-python phase2/2a_validation/experiments/_02_false_negative_analysis.py
-python phase2/2a_validation/experiments/_03_bootstrap_significance.py
+# Validate any generated manifest against the Pydantic v2.1 RigorChecklist contract
+cot-faith validate-manifest results/qwen15_arith/manifest.json
 ```
 
-### Phase 2B — scaling to Qwen2.5-Math (GPU required)
+### 4. Tier-2 Full GPU Replication (Modal / Colab — Step 2)
+
+Full 500-pair GPU runs across `qwen25-1.5b-instruct`, `qwen25-7b-instruct`, and `gemma2-2b-it` on both `arithmetic` and `hint_mcq` are ready to launch via `runners/`:
 
 ```bash
-pip install -e ".[phase2b]"
+# Fast 20-pair Modal smoke test
+modal run runners/modal_runner.py --model qwen25-1.5b-instruct --task arithmetic --n-pairs 20
 
-# Full pipeline: dataset generation + circuit discovery + detection probe + intervention
-python phase2/2b_scaling/colab_runner.py --model qwen25-math-1.5b --device auto
-
-# Skip early steps to re-run only intervention (reuses existing dataset/circuit/probe)
-python phase2/2b_scaling/colab_runner.py --model qwen25-math-1.5b --device auto \
-  --skip-dataset --skip-discovery --skip-probe
-
-# Or run individual steps
-python phase2/2b_scaling/src/dataset_generator.py --model qwen25-math-1.5b
-python phase2/2b_scaling/experiments/circuit_discovery.py --model qwen25-math-1.5b
-python phase2/2b_scaling/experiments/detection_probe.py --model qwen25-math-1.5b
-python phase2/2b_scaling/experiments/intervention.py --model qwen25-math-1.5b
+# Full parallel 3-model × 2-task replication (6 runs concurrently)
+modal run runners/modal_runner.py --all-core --all-tasks --n-pairs 500
 ```
 
-## Research Questions
+See [`runners/README.md`](runners/README.md) for HuggingFace secret configuration, GPU tier overrides, and Google Colab usage.
 
-### Phase 2A — Validation (complete)
+### 5. GlassChain Web Explorer (`web/`)
 
-| RQ | Question | Answer |
-|----|----------|--------|
-| **RQ1** | Does the probe satisfy Hewitt-Liang selectivity? | **Yes** (selectivity=0.110 > 0). Scramble ablation confirms structural reliance (degradation=0.183). |
-| **RQ2** | What explains probe false negatives? | **Irreducible noise** — 51 FNs with no carry overrepresentation or magnitude clustering. |
-| **RQ3** | Is L7H6's dominance as top shortcut head robust? | **As discriminator, yes** (highest probe coef). **As causal driver, no** — L0MLP dominates restoration scores. These measure different things. |
+The `web/` React + TypeScript application powers the interactive GlassChain dashboard (deployable to `ashioyajotham.github.io`), reading canonical `BenchmarkIndex` manifests plus `docs/audit_v1_results.json`:
 
-### Phase 2B — Scaling & Cross-Architecture (complete)
+```bash
+cd web
+npm install
+npm run dev
+```
 
-| RQ | Question | Answer |
-|----|----------|--------|
-| **RQ4** | Does the same circuit structure emerge across architectures? | **Partially** — Dual-metric divergence replicates in 4/4 models. But Layer 0 bottleneck is architecture-dependent: #1 in global-attention models (GPT-2, Qwen), NOT in Gemma 2 (sliding window attention shifts bottleneck to L20). |
-| **RQ5** | Does ablating shortcut heads change model behaviour? | **Yes, weakly** — max 3.4% across both Qwen 7B and Gemma 2B. Shortcut is distributed regardless of architecture. |
-| **RQ6** | Is faithful reasoning preserved under shortcut ablation? | **Yes** — 88–100% across all models. Dual-circuit separation holds cross-architecture. |
-| **RQ7** | Do linear probes scale? | **Within-family: no** (Qwen AUC: 0.617 → 0.536). **Cross-architecture: architecture matters more than scale** — Gemma 2B (0.633) beats Qwen 7B (0.536) despite being smaller. |
-| **RQ8** | Is the faithfulness signal localized or distributed? | **Architecture-dependent** — distributed in GPT-2/Qwen, but **localized** in Gemma 2B (circuit beats random layers, gap=+0.071). |
-
-## The `shared/` Library
-
-The `shared/` package contains all model-agnostic code extracted from Phase 1, ensuring one tested implementation across models:
-
-- **`shared.patching`** — hook factories (`make_head_patch_hook`, `make_zero_ablation_hook`), `compute_restoration_score`, `run_full_patching_sweep`, `ContrastivePair` runner
-- **`shared.probing`** — `FaithfulnessProbe` (logistic regression with selectivity via Hewitt-Liang control tasks, MDL, bootstrap CI), `SteeringVectorDetector` (difference-of-means), `generate_control_labels`
-- **`shared.data`** — `generate_arithmetic_dataset` (addition/subtraction/multiplication/mixed), `verified_tokenize`, `load_jsonl`, `stratified_split`
-- **`shared.visualization`** — `plot_head_restoration_heatmap`, `plot_roc_curve`, `plot_circuit_graph`
+---
 
 ## Key Dependencies
 
 | Package | Purpose |
-|---------|---------|
-| `transformer-lens` | Hooked transformer models for activation access |
-| `torch` | Tensor computation + GPU |
-| `scikit-learn` | Linear probes, metrics |
-| `scipy` | Statistical tests (bootstrap, rank correlation) |
-| `plotly` / `matplotlib` | Visualization |
-| `modal` | Remote GPU execution (Phase 2B) |
-| `wandb` | Experiment tracking (Phase 2B) |
+|---|---|
+| `pydantic` (`>=2.6`) | Canonical schema enforcement & contrastive pair invariants |
+| `numpy`, `scipy`, `scikit-learn` | Robust statistics, pair-grouped CV probes, permutation tests, online MDL |
+| `torch`, `transformer-lens`, `transformers` | Hooked model forward passes, activation patching, ablations (`[models]`) |
+| `modal` | Parallel cloud GPU execution (`[cloud]`) |
+| `pytest`, `ruff` | Automated testing & linting (`[dev]`) |
 
-See [`pyproject.toml`](pyproject.toml) for full dependency specification with optional groups.
+---
 
-## Related Work
+## References
 
-- Wang et al. (2022). [Interpretability in the Wild](https://arxiv.org/abs/2211.00593) — path patching methodology
-- Turpin et al. (2023). [Language Models Don't Always Say What They Think](https://arxiv.org/abs/2305.04388) — CoT unfaithfulness evidence
-- Chen et al. (2025). [Reasoning Models Don't Always Say What They Think](https://arxiv.org/abs/2505.05410) — Anthropic's behavioural results
-- Yang et al. (EMNLP 2025). [Unveiling Internal Reasoning Modes in LLMs](https://aclanthology.org/2025.emnlp-main.136/) — latent reasoning vs shortcuts
-- Hewitt & Liang (2019). [Designing and Interpreting Probes with Control Tasks](https://arxiv.org/abs/1909.03368) — probe selectivity standard
-- Belinkov (2022). [Probing Classifiers: Promises, Shortcomings, and Advances](https://arxiv.org/abs/2102.12452) — probe validity critique
-- Hubinger et al. (2019). [Risks from Learned Optimization](https://arxiv.org/abs/1906.01820) — deceptive alignment framing
+- Bogdan, P. C., Macar, U., Nanda, N., & Conmy, A. (2025). *Thought Anchors: Which LLM Reasoning Steps Matter?* arXiv:2506.19143.
+- Chen, Y., Benton, J., Radhakrishnan, A., Uesato, J., Denison, C., Schulman, J., Somani, A., Hase, P., Wagner, M., Roger, F., Mikulik, V., Bowman, S. R., Leike, J., Kaplan, J., & Perez, E. (2025). *Reasoning Models Don't Always Say What They Think.* arXiv:2505.05410.
+- Hewitt, J., & Liang, P. (2019). *Designing and Interpreting Probes with Control Tasks.* EMNLP.
+- Hubinger, E., van Merwijk, C., Mikulik, V., Skalse, J., & Garrabrant, S. (2019). *Risks from Learned Optimization in Advanced Machine Learning Systems.* arXiv:1906.01820.
+- Turpin, M., Michael, J., Perez, E., & Bowman, S. R. (2023). *Language Models Don't Always Say What They Think: Unfaithful Explanations in Chain-of-Thought Prompting.* NeurIPS.
+- Voita, E., & Titov, I. (2020). *Information-Theoretic Probing with Minimum Description Length.* EMNLP.
+- Wang, K., Variengien, A., Conmy, A., Shlegeris, B., & Steinhardt, J. (2023). *Interpretability in the Wild: A Circuit for Indirect Object Identification in GPT-2 Small.* ICLR.
+- Yang, Y., et al. (2025). *Unveiling Internal Reasoning Modes in LLMs.* EMNLP.
+- Zhang, F., & Nanda, N. (2024). *Towards Best Practices of Activation Patching in Language Models: Metrics and Methods.* ICLR.
+
+---
 
 ## Author
 

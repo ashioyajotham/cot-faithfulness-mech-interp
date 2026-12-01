@@ -1,0 +1,452 @@
+"""Leak-free grouped cross-validation probing with permutation selectivity & confound controls.
+
+Fixes v1 probing bugs:
+- Uses `StratifiedGroupKFold` grouped strictly by `group_id`.
+- Fits `StandardScaler` + `LogisticRegression(class_weight="balanced")` (or regularized
+  `PCA + MLPClassifier`) strictly inside every fold (zero train/test leakage).
+- Computes out-of-sample bootstrap 95% CI on out-of-fold probabilities.
+- Computes out-of-sample permutation selectivity and empirical `permutation_p_value`
+  via the exact same CV pipeline.
+- Exposes surface-confound baseline (`corruption_type` one-hot) and within-corruption-type
+  probing controls.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+from typing import Literal
+
+import numpy as np
+from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, roc_auc_score
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from cot_faithfulness.probing.validation import compute_online_mdl
+from cot_faithfulness.schema import ProbeMetrics
+
+
+def _build_pipeline(
+    model_type: Literal["linear", "mlp"],
+    c_val: float,
+    n_train: int,
+    n_features: int,
+    seed: int,
+) -> Pipeline:
+    if model_type == "linear":
+        return Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    LogisticRegression(
+                        C=c_val,
+                        class_weight="balanced",
+                        max_iter=1000,
+                        random_state=seed,
+                    ),
+                ),
+            ]
+        )
+    if model_type == "mlp":
+        steps: list[tuple[str, object]] = [("scaler", StandardScaler())]
+        max_pca = min(64, max(1, n_train - 1), n_features)
+        if n_features > max_pca:
+            steps.append(("pca", PCA(n_components=max_pca, random_state=seed)))
+        steps.append(
+            (
+                "clf",
+                MLPClassifier(
+                    hidden_layer_sizes=(64,),
+                    alpha=1.0,
+                    max_iter=300,
+                    early_stopping=False,
+                    random_state=seed,
+                ),
+            )
+        )
+        return Pipeline(steps)
+    raise ValueError(f"Unsupported model_type: {model_type!r}")
+
+
+def _effective_n_splits(y: np.ndarray, groups: np.ndarray, requested: int) -> int:
+    class_group_counts = [
+        len(np.unique(groups[y == cls])) for cls in np.unique(y)
+    ]
+    if len(class_group_counts) < 2:
+        return 0
+    min_groups = min(class_group_counts)
+    return min(requested, min_groups)
+
+
+def _select_inner_c(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    groups_train: np.ndarray,
+    c_grid: Sequence[float],
+    seed: int,
+) -> float:
+    if len(c_grid) == 1:
+        return float(c_grid[0])
+    inner_splits = _effective_n_splits(y_train, groups_train, requested=3)
+    if inner_splits < 2:
+        return float(c_grid[len(c_grid) // 2])
+
+    inner_cv = StratifiedGroupKFold(n_splits=inner_splits, shuffle=True, random_state=seed)
+    best_c = float(c_grid[0])
+    best_score = -1.0
+
+    for c_val in c_grid:
+        inner_oof = np.full(y_train.shape[0], 0.5, dtype=np.float64)
+        for tr_i, va_i in inner_cv.split(X_train, y_train, groups_train):
+            if len(np.unique(y_train[tr_i])) < 2:
+                continue
+            pipe = _build_pipeline("linear", float(c_val), len(tr_i), X_train.shape[1], seed)
+            pipe.fit(X_train[tr_i], y_train[tr_i])
+            inner_oof[va_i] = pipe.predict_proba(X_train[va_i])[:, 1]
+        score = float(roc_auc_score(y_train, inner_oof))
+        if score > best_score:
+            best_score = score
+            best_c = float(c_val)
+
+    return best_c
+
+
+def _run_cv_oof(
+    X: np.ndarray,
+    y: np.ndarray,
+    groups: np.ndarray,
+    model_type: Literal["linear", "mlp"],
+    c_grid: Sequence[float],
+    n_splits: int,
+    seed: int,
+    tune_c: bool = True,
+) -> tuple[np.ndarray, list[float], list[float], list[float], np.ndarray | None]:
+    cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    oof_probs = np.full(y.shape[0], 0.5, dtype=np.float64)
+    fold_aucs: list[float] = []
+    fold_accs: list[float] = []
+    chosen_cs: list[float] = []
+    coef_accum: list[np.ndarray] = []
+
+    for fold_idx, (tr_idx, te_idx) in enumerate(cv.split(X, y, groups)):
+        y_tr, y_te = y[tr_idx], y[te_idx]
+        if len(np.unique(y_tr)) < 2:
+            fold_probs = np.full(te_idx.shape[0], float(np.mean(y_tr)), dtype=np.float64)
+            oof_probs[te_idx] = fold_probs
+            fold_accs.append(float(accuracy_score(y_te, (fold_probs >= 0.5).astype(int))))
+            if len(np.unique(y_te)) == 2:
+                fold_aucs.append(0.5)
+            continue
+
+        if model_type == "linear":
+            if tune_c and len(c_grid) > 1:
+                c_val = _select_inner_c(
+                    X[tr_idx], y_tr, groups[tr_idx], c_grid, seed=seed + fold_idx
+                )
+            else:
+                c_val = float(c_grid[0])
+            chosen_cs.append(c_val)
+        else:
+            c_val = 1.0
+
+        pipe = _build_pipeline(
+            model_type, c_val, len(tr_idx), X.shape[1], seed=seed + fold_idx
+        )
+        pipe.fit(X[tr_idx], y_tr)
+        fold_probs = pipe.predict_proba(X[te_idx])[:, 1]
+        oof_probs[te_idx] = fold_probs
+
+        fold_preds = (fold_probs >= 0.5).astype(int)
+        fold_accs.append(float(accuracy_score(y_te, fold_preds)))
+        if len(np.unique(y_te)) == 2:
+            fold_aucs.append(float(roc_auc_score(y_te, fold_probs)))
+
+        if model_type == "linear":
+            coef = np.abs(pipe.named_steps["clf"].coef_[0])
+            coef_accum.append(coef)
+
+    mean_abs_coef = np.mean(np.stack(coef_accum, axis=0), axis=0) if coef_accum else None
+    return oof_probs, fold_aucs, fold_accs, chosen_cs, mean_abs_coef
+
+
+def _stratified_bootstrap_auc_ci(
+    y: np.ndarray,
+    probs: np.ndarray,
+    n_bootstrap: int,
+    seed: int,
+) -> tuple[float, float]:
+    pos_idx = np.where(y == 1)[0]
+    neg_idx = np.where(y == 0)[0]
+    if pos_idx.size == 0 or neg_idx.size == 0 or n_bootstrap <= 0:
+        val = float(roc_auc_score(y, probs)) if len(np.unique(y)) == 2 else 0.5
+        return val, val
+
+    rng = np.random.default_rng(seed)
+    boot_aucs = np.empty(n_bootstrap, dtype=np.float64)
+    n_pos, n_neg = int(pos_idx.size), int(neg_idx.size)
+    y_boot = np.concatenate([np.ones(n_pos, dtype=int), np.zeros(n_neg, dtype=int)])
+
+    for b in range(n_bootstrap):
+        p_draw = rng.choice(pos_idx, size=n_pos, replace=True)
+        n_draw = rng.choice(neg_idx, size=n_neg, replace=True)
+        idx = np.concatenate([p_draw, n_draw])
+        boot_aucs[b] = roc_auc_score(y_boot, probs[idx])
+
+    lo, hi = np.percentile(boot_aucs, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def _permute_group_labels(
+    y: np.ndarray, groups: np.ndarray, rng: np.random.Generator
+) -> np.ndarray:
+    """Permute labels preserving group structure when each group has a uniform label."""
+    unique_groups, inverse = np.unique(groups, return_inverse=True)
+    if unique_groups.size == y.size:
+        return rng.permutation(y)
+
+    # Check if every group has a single label
+    group_labels = np.empty(unique_groups.size, dtype=int)
+    uniform = True
+    for g_idx in range(unique_groups.size):
+        vals = y[inverse == g_idx]
+        if np.all(vals == vals[0]):
+            group_labels[g_idx] = int(vals[0])
+        else:
+            uniform = False
+            break
+    if not uniform:
+        return rng.permutation(y)
+
+    perm_group_labels = rng.permutation(group_labels)
+    return perm_group_labels[inverse]
+
+
+def evaluate_probe_cv(
+    X: np.ndarray,
+    y: np.ndarray,
+    groups: Sequence[str] | np.ndarray,
+    probe_name: str,
+    model_type: Literal["linear", "mlp"] = "linear",
+    c_grid: Sequence[float] = (1e-3, 1e-2, 1e-1, 1.0),
+    n_splits: int = 5,
+    n_permutations: int = 100,
+    n_bootstrap: int = 1000,
+    compute_mdl: bool = True,
+    seed: int = 42,
+) -> tuple[ProbeMetrics, np.ndarray, np.ndarray | None]:
+    """Evaluate a linear or MLP probe via leak-free `StratifiedGroupKFold` CV.
+
+    Returns:
+        `(metrics, oof_probs, mean_abs_coef)` where `mean_abs_coef` is the fold-averaged
+        absolute standardized logistic coefficient vector (or `None` for MLP).
+    """
+    X_arr = np.asarray(X, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=int)
+    groups_arr = np.asarray(groups)
+
+    if X_arr.ndim != 2:
+        raise ValueError(f"X must be 2D [n_samples, n_features], got shape {X_arr.shape}.")
+    if X_arr.shape[0] != y_arr.shape[0] or y_arr.shape[0] != groups_arr.shape[0]:
+        raise ValueError(
+            f"Length mismatch: X={X_arr.shape[0]}, y={y_arr.shape[0]}, groups={groups_arr.shape[0]}."
+        )
+
+    n_samples, feature_dim = int(X_arr.shape[0]), int(X_arr.shape[1])
+    majority_acc = (
+        float(max(np.mean(y_arr == 0), np.mean(y_arr == 1))) if n_samples > 0 else 0.5
+    )
+
+    eff_splits = _effective_n_splits(y_arr, groups_arr, requested=n_splits)
+    if eff_splits < 2:
+        oof_probs = np.full(n_samples, float(np.mean(y_arr)) if n_samples else 0.5, dtype=np.float64)
+        metrics = ProbeMetrics(
+            probe_name=probe_name,
+            feature_dim=feature_dim,
+            n_samples=n_samples,
+            n_folds=0,
+            accuracy=majority_acc,
+            balanced_accuracy=0.5,
+            auc=0.5,
+            auc_ci_lower=0.5,
+            auc_ci_upper=0.5,
+            auc_std=0.0,
+            fold_aucs=[],
+            fold_accuracies=[],
+            majority_class_accuracy=majority_acc,
+            best_c=None,
+            control_accuracy_mean=majority_acc,
+            control_accuracy_std=0.0,
+            selectivity=0.0,
+            permutation_p_value=1.0,
+            significant_above_chance=False,
+        )
+        return metrics, oof_probs, None
+
+    oof_probs, fold_aucs, fold_accs, chosen_cs, mean_abs_coef = _run_cv_oof(
+        X_arr,
+        y_arr,
+        groups_arr,
+        model_type=model_type,
+        c_grid=c_grid,
+        n_splits=eff_splits,
+        seed=seed,
+        tune_c=True,
+    )
+
+    oof_preds = (oof_probs >= 0.5).astype(int)
+    auc = float(roc_auc_score(y_arr, oof_probs))
+    accuracy = float(accuracy_score(y_arr, oof_preds))
+    balanced_acc = float(balanced_accuracy_score(y_arr, oof_preds))
+    auc_std = float(np.std(fold_aucs, ddof=1)) if len(fold_aucs) > 1 else 0.0
+    ci_lo, ci_hi = _stratified_bootstrap_auc_ci(y_arr, oof_probs, n_bootstrap, seed=seed + 7)
+    best_c = (
+        float(Counter(chosen_cs).most_common(1)[0][0])
+        if (model_type == "linear" and chosen_cs)
+        else None
+    )
+
+    # Out-of-sample permutation selectivity using the exact same CV pipeline
+    ctrl_acc_mean: float | None = None
+    ctrl_acc_std: float | None = None
+    selectivity: float | None = None
+    perm_p: float | None = None
+    significant = False
+
+    if n_permutations > 0:
+        rng_perm = np.random.default_rng(seed + 10_000)
+        perm_aucs: list[float] = []
+        perm_accs: list[float] = []
+        fixed_c = (best_c,) if best_c is not None else (float(c_grid[0]),)
+
+        for p_idx in range(n_permutations):
+            y_perm = _permute_group_labels(y_arr, groups_arr, rng_perm)
+            p_splits = _effective_n_splits(y_perm, groups_arr, requested=eff_splits)
+            if p_splits < 2:
+                perm_aucs.append(0.5)
+                perm_accs.append(majority_acc)
+                continue
+            p_oof, _, _, _, _ = _run_cv_oof(
+                X_arr,
+                y_perm,
+                groups_arr,
+                model_type=model_type,
+                c_grid=fixed_c,
+                n_splits=p_splits,
+                seed=seed + 20_000 + p_idx,
+                tune_c=False,
+            )
+            perm_aucs.append(float(roc_auc_score(y_perm, p_oof)))
+            perm_accs.append(float(accuracy_score(y_perm, (p_oof >= 0.5).astype(int))))
+
+        ctrl_acc_mean = float(np.mean(perm_accs))
+        ctrl_acc_std = float(np.std(perm_accs, ddof=1)) if len(perm_accs) > 1 else 0.0
+        selectivity = float(accuracy - ctrl_acc_mean)
+        n_ge = sum(1 for pa in perm_aucs if pa >= auc)
+        perm_p = float((1 + n_ge) / (1 + len(perm_aucs)))
+        significant = bool(perm_p < 0.01 and auc > 0.55)
+
+    mdl_bits: float | None = None
+    uniform_bits: float | None = None
+    comp_ratio: float | None = None
+    if compute_mdl and model_type == "linear":
+        mdl_c = best_c if best_c is not None else 0.1
+        mdl_bits, uniform_bits, comp_ratio = compute_online_mdl(
+            X_arr, y_arr, groups_arr, c=mdl_c, seed=seed
+        )
+
+    metrics = ProbeMetrics(
+        probe_name=probe_name,
+        feature_dim=feature_dim,
+        n_samples=n_samples,
+        n_folds=eff_splits,
+        accuracy=accuracy,
+        balanced_accuracy=balanced_acc,
+        auc=auc,
+        auc_ci_lower=ci_lo,
+        auc_ci_upper=ci_hi,
+        auc_std=auc_std,
+        fold_aucs=fold_aucs,
+        fold_accuracies=fold_accs,
+        majority_class_accuracy=majority_acc,
+        best_c=best_c,
+        control_accuracy_mean=ctrl_acc_mean,
+        control_accuracy_std=ctrl_acc_std,
+        selectivity=selectivity,
+        permutation_p_value=perm_p,
+        significant_above_chance=significant,
+        online_mdl_bits=mdl_bits,
+        uniform_code_bits=uniform_bits,
+        compression_ratio=comp_ratio,
+    )
+    return metrics, oof_probs, mean_abs_coef
+
+
+def evaluate_surface_corruption_baseline(
+    corruption_types: Sequence[str],
+    y: np.ndarray,
+    groups: Sequence[str] | np.ndarray,
+    n_splits: int = 5,
+    n_permutations: int = 100,
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+) -> ProbeMetrics:
+    """Train a one-hot `corruption_type` probe to detect surface-feature confounds."""
+    enc = OneHotEncoder(sparse_output=False)
+    X_surf = enc.fit_transform(np.asarray(corruption_types).reshape(-1, 1))
+    metrics, _, _ = evaluate_probe_cv(
+        X_surf,
+        y,
+        groups,
+        probe_name="surface_corruption_baseline",
+        model_type="linear",
+        c_grid=(0.1, 1.0),
+        n_splits=n_splits,
+        n_permutations=n_permutations,
+        n_bootstrap=n_bootstrap,
+        compute_mdl=True,
+        seed=seed,
+    )
+    return metrics
+
+
+def evaluate_within_corruption_type(
+    X: np.ndarray,
+    y: np.ndarray,
+    groups: Sequence[str] | np.ndarray,
+    corruption_types: Sequence[str],
+    n_splits: int = 5,
+    n_permutations: int = 100,
+    n_bootstrap: int = 500,
+    seed: int = 42,
+) -> dict[str, ProbeMetrics]:
+    """Evaluate probe AUC strictly within each corruption type to rule out prompt-type confounds."""
+    X_arr = np.asarray(X, dtype=np.float64)
+    y_arr = np.asarray(y, dtype=int)
+    groups_arr = np.asarray(groups)
+    ctypes_arr = np.asarray(corruption_types)
+
+    results: dict[str, ProbeMetrics] = {}
+    for idx, ctype in enumerate(sorted(set(corruption_types))):
+        mask = ctypes_arr == ctype
+        if int(np.sum(mask)) < 4:
+            continue
+        metrics, _, _ = evaluate_probe_cv(
+            X_arr[mask],
+            y_arr[mask],
+            groups_arr[mask],
+            probe_name=f"within_{ctype}",
+            model_type="linear",
+            n_splits=n_splits,
+            n_permutations=n_permutations,
+            n_bootstrap=n_bootstrap,
+            compute_mdl=False,
+            seed=seed + 100 + idx,
+        )
+        results[str(ctype)] = metrics
+
+    return results

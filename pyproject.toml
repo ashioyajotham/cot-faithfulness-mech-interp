@@ -4,55 +4,72 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cot-faithfulness"
-version = "2.0.0"
-description = "Mechanistic detection of unfaithful chain-of-thought reasoning"
+version = "2.1.0"
+description = "GlassChain: Mechanistic interpretability workbench and benchmark for Chain-of-Thought faithfulness"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [{name = "Victor Ashioya", email = "ashioyajotham@gmail.com"}]
+keywords = [
+    "mechanistic-interpretability",
+    "chain-of-thought",
+    "faithfulness",
+    "ai-safety",
+    "activation-patching",
+    "linear-probes",
+]
 
 dependencies = [
-    "torch>=2.0",
-    "transformer-lens>=2.0",
-    "transformers>=4.40",
     "numpy>=1.26",
-    "einops",
-    "jaxtyping",
+    "scipy>=1.12",
+    "scikit-learn>=1.4",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
-phase1 = [
-    "scikit-learn>=1.4",
-    "matplotlib",
-    "seaborn",
-    "plotly",
-    "networkx",
-    "wandb>=0.16",
-    "joblib",
-    "pandas",
+models = [
+    "torch>=2.2",
+    "transformer-lens>=2.0",
+    "transformers>=4.44",
+    "accelerate>=0.30",
+    "datasets>=2.19",
+    "huggingface-hub>=0.23",
 ]
-phase2a = [
-    "cot-faithfulness[phase1]",
-    "scipy>=1.12",
+viz = [
+    "matplotlib>=3.8",
+    "plotly>=5.20",
 ]
-phase2b = [
-    "cot-faithfulness[phase2a]",
-    "modal",
-    "datasets",
+cloud = [
+    "modal>=0.64",
 ]
 dev = [
-    "cot-faithfulness[phase2b]",
-    "pytest>=7.0",
-    "ruff",
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+all = [
+    "cot-faithfulness[models,viz,cloud,dev]",
 ]
 
+[project.scripts]
+glasschain = "cot_faithfulness.cli:main"
+cot-faith = "cot_faithfulness.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
 [tool.setuptools.packages.find]
-include = ["shared*", "phase2*", "modal_jobs*"]
+where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+addopts = "-ra"
 
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]

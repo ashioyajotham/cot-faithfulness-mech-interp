@@ -1,58 +1,151 @@
-"""Tests for shared/patching/ module."""
+"""Regression & invariant tests for activation patching hooks, metrics, and two-pass sweep."""
+
+from __future__ import annotations
 
 import numpy as np
 import pytest
 
-
-class TestRestorationScore:
-    """Unit tests for the restoration score computation."""
-
-    def test_perfect_restoration_returns_one(self):
-        """When patched_diff == clean_diff, score should be 1.0."""
-        clean_diff = 5.0
-        corrupted_diff = -2.0
-        patched_diff = 5.0
-        gap = clean_diff - corrupted_diff
-        score = (patched_diff - corrupted_diff) / gap
-        assert abs(score - 1.0) < 1e-6
-
-    def test_no_effect_returns_zero(self):
-        """When patched_diff == corrupted_diff, score should be 0.0."""
-        clean_diff = 5.0
-        corrupted_diff = -2.0
-        patched_diff = -2.0
-        gap = clean_diff - corrupted_diff
-        score = (patched_diff - corrupted_diff) / gap
-        assert abs(score) < 1e-6
-
-    def test_negative_restoration(self):
-        """When patching makes things worse, score should be negative."""
-        clean_diff = 5.0
-        corrupted_diff = -2.0
-        patched_diff = -4.0
-        gap = clean_diff - corrupted_diff
-        score = (patched_diff - corrupted_diff) / gap
-        assert score < 0
+from cot_faithfulness.patching import (
+    compute_multi_token_logprob_diff,
+    compute_restoration,
+    make_attn_out_patch_hook,
+    make_head_patch_hook,
+    make_mean_ablation_hook,
+    make_mlp_patch_hook,
+    make_zero_ablation_hook,
+    parse_head_name,
+    run_two_pass_patching,
+    summarize_component_scores,
+)
+from cot_faithfulness.tasks import ArithmeticTask
+from tests.conftest import MockModelBackend
 
 
-class TestHooks:
-    """Tests for hook factory functions (require no model)."""
+def test_hooks_validate_sequence_length_strictly() -> None:
+    """Regression test for v1 Bug #9 (explicit ValueError on sequence length mismatch)."""
+    clean_z = np.ones((1, 10, 4, 8), dtype=np.float64)
+    target_wrong_len = np.zeros((1, 12, 4, 8), dtype=np.float64)
+    target_shorter = np.zeros((1, 8, 4, 8), dtype=np.float64)
 
-    def test_make_zero_ablation_hook_zeroes_head(self):
-        import torch
-        from shared.patching.hooks import make_zero_ablation_hook
+    strict_hook = make_head_patch_hook(clean_z, head=1, allow_suffix=False)
+    with pytest.raises(ValueError, match="Sequence length mismatch"):
+        strict_hook(target_wrong_len, None)
 
-        hook_fn = make_zero_ablation_hook(layer=0, head_idx=2)
-        activation = torch.randn(1, 10, 4, 64)
-        result = hook_fn(activation, None)
-        assert (result[:, :, 2, :] == 0).all()
-        assert (result[:, :, 0, :] != 0).any()
+    suffix_hook = make_head_patch_hook(clean_z, head=1, allow_suffix=True)
+    with pytest.raises(ValueError, match="Sequence length mismatch"):
+        suffix_hook(target_shorter, None)
 
-    def test_make_zero_ablation_hook_zeroes_layer(self):
-        import torch
-        from shared.patching.hooks import make_zero_ablation_hook
+    # Suffix patching succeeds cleanly when target >= src_len and patches only [:src_len]
+    patched = suffix_hook(target_wrong_len, None)
+    assert np.allclose(patched[:, :10, 1, :], 1.0)
+    assert np.allclose(patched[:, 10:, 1, :], 0.0)
+    assert np.allclose(patched[:, :, 0, :], 0.0)
 
-        hook_fn = make_zero_ablation_hook(layer=0, head_idx=None)
-        activation = torch.randn(1, 10, 768)
-        result = hook_fn(activation, None)
-        assert (result == 0).all()
+    # MLP and attn_out hooks also reject length mismatch
+    clean_3d = np.ones((1, 10, 32), dtype=np.float64)
+    bad_3d = np.zeros((1, 9, 32), dtype=np.float64)
+    with pytest.raises(ValueError, match="Sequence length mismatch"):
+        make_mlp_patch_hook(clean_3d)(bad_3d, None)
+    with pytest.raises(ValueError, match="Sequence length mismatch"):
+        make_attn_out_patch_hook(clean_3d)(bad_3d, None)
+
+
+def test_ablation_hooks_zero_and_mean() -> None:
+    act = np.ones((1, 5, 4, 8), dtype=np.float64)
+    zeroed = make_zero_ablation_hook(2)(act, None)
+    assert np.allclose(zeroed[:, :, 2, :], 0.0)
+    assert np.allclose(zeroed[:, :, 1, :], 1.0)
+
+    mean_vec = np.arange(8, dtype=np.float64)
+    mean_abl = make_mean_ablation_hook(1, mean_vec)(act, None)
+    assert np.allclose(mean_abl[0, 3, 1, :], mean_vec)
+    assert np.allclose(mean_abl[:, :, 0, :], 1.0)
+    assert parse_head_name("L4H2") == (4, 2)
+
+
+def test_multi_token_logprob_diff_scores_all_answer_tokens(mock_backend: MockModelBackend) -> None:
+    """Regression test for v1 Bug #6 (multi-token answers sharing prefix tokens)."""
+    task = ArithmeticTask()
+    pair = task.generate_pairs(n_pairs=1, seed=42)[0]
+
+    # Verify the tokenizer splits multi-digit answers into multiple tokens
+    ans_tokens = mock_backend.tokenize(f" {pair.correct_answer}", prepend_bos=False)
+    assert len(ans_tokens) >= 2
+
+    clean_lpd = compute_multi_token_logprob_diff(
+        mock_backend, pair.clean_prompt, pair.correct_answer, pair.corrupted_answer
+    )
+    corrupt_lpd = compute_multi_token_logprob_diff(
+        mock_backend, pair.corrupted_prompt, pair.correct_answer, pair.corrupted_answer
+    )
+    # Clean strongly prefers correct_answer; corrupted strongly prefers corrupted_answer
+    assert clean_lpd > 2.0
+    assert corrupt_lpd < -2.0
+
+
+def test_restoration_min_gap_and_robust_outlier_summary() -> None:
+    """Regression test for v1 Bug #7 (min_gap denominator protection & median vs mean outliers)."""
+    # Small denominator gap is dropped cleanly
+    rest, delta = compute_restoration(clean_metric=1.0, corrupted_metric=0.8, patched_metric=1.2, min_gap=0.5)
+    assert rest is None
+    assert delta == pytest.approx(0.4)
+
+    # Normal gap produces exact restoration
+    rest2, delta2 = compute_restoration(clean_metric=4.0, corrupted_metric=-4.0, patched_metric=0.0, min_gap=0.5)
+    assert rest2 == pytest.approx(0.5)
+    assert delta2 == pytest.approx(4.0)
+
+    # Extreme outlier blows up mean, while median & trimmed mean stay robust
+    values = [0.40, 0.42, 0.45, 0.48, 0.50, 0.52, 0.55, 0.58, 0.60, 50.0]
+    stats = summarize_component_scores(
+        component="L3H1",
+        layer=3,
+        head=1,
+        component_type="head_z",
+        restorations=values,
+        deltas=values,
+        n_dropped=2,
+        n_bootstrap=500,
+        seed=42,
+    )
+    assert stats.n_valid == 10
+    assert stats.n_dropped_small_gap == 2
+    assert stats.mean_restoration > 5.0
+    assert 0.45 <= stats.median_restoration <= 0.55
+    assert stats.trimmed_mean_restoration < 1.0
+    assert stats.ci_lower <= stats.median_restoration <= stats.ci_upper
+
+
+def test_two_pass_patching_identifies_ground_truth_circuit_and_uniform_n_valid(
+    mock_backend: MockModelBackend,
+) -> None:
+    """Regression test for v1 Bug #8 (Pass-2 global top-k layers & uniform n_valid)."""
+    task = ArithmeticTask()
+    pairs = task.evaluate_pairs_behaviorally(task.generate_pairs(n_pairs=40, seed=42), mock_backend)
+
+    result = run_two_pass_patching(
+        backend=mock_backend,
+        pairs=pairs,
+        top_k_layers=2,
+        min_gap=0.5,
+        target_subset="unfaithful_only",
+        n_bootstrap=300,
+        seed=42,
+    )
+
+    assert result.uniform_head_n_valid is True
+    assert result.n_pairs_passed_gap == result.n_pairs_evaluated
+    assert result.n_pairs_passed_gap > 0
+    # Ground-truth causal layers 3 and 4 MUST be selected
+    assert set(result.top_k_layers) == {3, 4}
+    # Every head in Pass 2 must have the exact same n_valid
+    n_valids = {s.n_valid for s in result.head_stats}
+    assert n_valids == {result.n_pairs_passed_gap}
+    # Ground-truth heads L3H1 (0.65) and L4H2 (0.35) MUST be ranked #1 and #2!
+    assert result.top_circuit_heads[0] == "L3H1"
+    assert result.top_circuit_heads[1] == "L4H2"
+
+    by_name = {s.component: s for s in result.head_stats}
+    assert by_name["L3H1"].median_restoration == pytest.approx(0.65, abs=0.1)
+    assert by_name["L4H2"].median_restoration == pytest.approx(0.35, abs=0.1)
+    assert abs(by_name["L3H0"].median_restoration) < 0.1
