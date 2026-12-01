@@ -522,12 +522,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Suppress the interactive ASCII terminal banner.",
     )
 
+    prog = _detect_prog()
     parser = argparse.ArgumentParser(
-        prog=_detect_prog(),
+        prog=prog,
         description=(
-            f"GlassChain v{__version__}: Scientifically rigorous CoT faithfulness "
-            "mechanistic interpretability CLI."
+            f"GlassChain v{__version__}: Mechanistic interpretability workbench & CLI "
+            "for Chain-of-Thought faithfulness."
         ),
+        epilog=(
+            "Quick start:\n"
+            f"  {prog} list-models                                    List registered models & precisions\n"
+            f"  {prog} list-tasks                                     List contrastive CoT tasks\n"
+            f"  {prog} generate-preview --task hint_mcq --n-pairs 3   Preview contrastive CoT pairs (CPU)\n"
+            f"  {prog} run --model gemma2-2b-it --task arithmetic --out runs/gemma\n"
+            f"  {prog} validate-manifest runs/gemma/manifest.json     Validate a manifest against schema\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--no-banner",
@@ -540,7 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_banner = sub.add_parser(
         "banner",
@@ -677,6 +687,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
+    if args.command is None:
+        maybe_print_banner(no_banner=getattr(args, "no_banner", False))
+        parser.print_help()
+        return 0
     try:
         return int(args.func(args))
     except (ImportError, KeyError, ValueError, FileNotFoundError) as exc:

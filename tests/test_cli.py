@@ -343,3 +343,16 @@ def test_end_to_end_pipeline_manifest_compare_and_hf_dry_run(
     )
     cli_hf = json.loads(capsys.readouterr().out)
     assert cli_hf["n_records"] == 60
+
+
+def test_bare_cli_invocation_prints_help_and_exits_zero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Running bare `glasschain` without arguments prints quick-start help and exits 0."""
+    rc = main([])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "Quick start:" in captured.out
+    assert "list-models" in captured.out
+    assert captured.err == ""
+
