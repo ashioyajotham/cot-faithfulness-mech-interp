@@ -69,6 +69,16 @@ def test_build_launch_plan_backends_and_cost_estimates() -> None:
     assert "--all-core" in p_modal.command_str
     assert "--gpu L4" in p_modal.command_str
 
+    p_colab = build_launch_plan(
+        backend="colab",
+        model="gemma2-2b-it",
+        task="arithmetic",
+        n_pairs=200,
+    )
+    assert "runners/colab_runner.py" in p_colab.command_str
+    assert "--model gemma2-2b-it" in p_colab.command_str
+    assert p_colab.est_usd == 0.0
+
     p_local = build_launch_plan(
         backend="local",
         model="gpt2-small",
@@ -87,9 +97,11 @@ def test_tui_end_to_end_navigation_theme_and_views() -> None:
         async with app.run_test(size=(130, 38)) as pilot:
             await pilot.pause()
 
-            # 1. Boots cleanly on Studio in Obsidian Dark theme
+            # 1. Boots cleanly on Studio in Obsidian Dark theme with bold ASCII wordmark
             assert app.active_view == "studio"
             assert app.theme == "glasschain-dark"
+            hero_text = str(app.query_one("#studio-hero", Static).render())
+            assert "██████╗" in hero_text
 
             # Space toggles CircuitToggleCard between Faithful (27) and Shortcut (37)
             card = app.query_one("#circuit-toggle-card", CircuitToggleCard)
@@ -172,16 +184,16 @@ def test_tui_end_to_end_navigation_theme_and_views() -> None:
             await pilot.pause()
             assert circuits_view.active_run_idx != run_idx_before
 
-            # 4. Switch to [4] Cloud GPU Launcher: live updates command & cost
+            # 4. Switch to [4] Cloud GPU Launcher: live updates command & cost across GCP / Modal / Colab / Local
             await pilot.press("4")
             await pilot.pause()
             assert app.active_view == "cloud"
             cloud_view = app.query_one("#view-cloud", CloudGpuView)
             assert "gcloud_runner.py --mode vertex" in cloud_view.current_plan.command_str
 
-            cloud_view.query_one("#sel-backend", Select).value = "gcp_spot"
+            await pilot.click("#pill-backend-gcp_spot")
             cloud_view.query_one("#sel-model", Select).value = "qwen25-7b-instruct"
-            cloud_view.query_one("#sel-pairs", Select).value = 500
+            await pilot.click("#pill-pairs-500")
             cloud_view.query_one("#inp-gcs-bucket", Input).value = "gs://my-bucket"
             await pilot.pause()
 
@@ -191,6 +203,15 @@ def test_tui_end_to_end_navigation_theme_and_views() -> None:
             assert "--n-pairs 500" in cloud_view.current_plan.command_str
             assert "--bucket gs://my-bucket" in cloud_view.current_plan.command_str
             assert cloud_view.current_plan.gpu_flag == "a100-40gb"
+
+            # Verify Modal & Google Colab pills switch live cleanly
+            await pilot.click("#pill-backend-modal")
+            await pilot.pause()
+            assert "modal run runners/modal_runner.py" in cloud_view.current_plan.command_str
+
+            await pilot.click("#pill-backend-colab")
+            await pilot.pause()
+            assert "runners/colab_runner.py" in cloud_view.current_plan.command_str
 
             # Dry-run preview button works cleanly
             await pilot.click("#btn-cloud-dryrun")

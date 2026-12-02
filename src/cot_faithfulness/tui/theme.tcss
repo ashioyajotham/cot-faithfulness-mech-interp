@@ -1,5 +1,7 @@
 /* GlassChain Terminal Workbench — Obsidian Dark & Warm Archival Light
- * Zero default Textual blue/purple chrome. Calm, restrained, editorial precision.
+ * Editorial, borderless-first aesthetic inspired by Charmbracelet, Claude Code,
+ * and ashioyajotham.github.io: crisp surface contrast, thick left accent stripes,
+ * generous whitespace, bold block ASCII wordmark, zero box-soup clutter.
  */
 
 Screen {
@@ -8,23 +10,21 @@ Screen {
     layers: base overlay;
 }
 
-/* ── Top Navigation Bar & Bottom Keybind Strip ────────────────────────────── */
+/* ── Slim 1-Line Top Navigation Bar & Bottom Keybind Strip ────────────────── */
 
 TopNavBar {
     dock: top;
-    height: 2;
+    height: 1;
     background: $gc-surface;
     color: $gc-ink;
-    border-bottom: solid $gc-border;
     padding: 0 2;
 }
 
 BottomKeybar {
     dock: bottom;
-    height: 2;
+    height: 1;
     background: $gc-surface;
     color: $gc-muted;
-    border-top: solid $gc-border;
     padding: 0 2;
 }
 
@@ -39,35 +39,11 @@ BottomKeybar {
 .view-shell {
     width: 1fr;
     height: 1fr;
-    padding: 1 2;
+    padding: 1 3;
     background: $gc-canvas;
 }
 
-/* ── Shared Surface Cards & Hairline Typography ───────────────────────────── */
-
-.card {
-    background: $gc-surface;
-    border: solid $gc-border;
-    padding: 1 2;
-    height: auto;
-}
-
-.card-fill {
-    background: $gc-surface;
-    border: solid $gc-border;
-    padding: 1 2;
-    height: 1fr;
-}
-
-.card-elevated {
-    background: $gc-elevated;
-    border: solid $gc-border;
-    padding: 1 2;
-}
-
-.card:focus-within {
-    border: solid $gc-border-focus;
-}
+/* ── Editorial Surfaces (Left Accent Stripes instead of Box-Soup!) ────────── */
 
 .section-label {
     color: $gc-muted;
@@ -109,7 +85,7 @@ BottomKeybar {
 Button {
     background: $gc-elevated;
     color: $gc-ink;
-    border: solid $gc-border;
+    border: none;
     height: 3;
     min-width: 10;
     padding: 0 2;
@@ -119,20 +95,18 @@ Button {
 Button:hover {
     background: $gc-emerald-bg;
     color: $gc-emerald;
-    border: solid $gc-emerald;
 }
 
 Button:focus {
     background: $gc-emerald-bg;
     color: $gc-emerald;
-    border: solid $gc-emerald;
     text-style: bold;
 }
 
 Button.btn-primary {
     background: $gc-emerald-bg;
     color: $gc-emerald;
-    border: solid $gc-emerald;
+    border-left: thick $gc-emerald;
     text-style: bold;
 }
 
@@ -140,21 +114,20 @@ Button.btn-primary:hover,
 Button.btn-primary:focus {
     background: $gc-emerald;
     color: $gc-canvas;
-    border: solid $gc-emerald;
     text-style: bold;
 }
 
 Button.btn-amber {
     background: $gc-amber-bg;
     color: $gc-amber;
-    border: solid $gc-amber;
+    border-left: thick $gc-amber;
+    text-style: bold;
 }
 
 Button.btn-amber:hover,
 Button.btn-amber:focus {
     background: $gc-amber;
     color: $gc-canvas;
-    border: solid $gc-amber;
     text-style: bold;
 }
 
@@ -180,18 +153,25 @@ Button.pill-btn.active {
     text-style: bold;
 }
 
+Button.pill-btn.active-amber {
+    background: $gc-amber-bg;
+    color: $gc-amber;
+    text-style: bold;
+}
+
 /* ── Bespoke Inputs & Selects ─────────────────────────────────────────────── */
 
 Input {
     background: $gc-elevated;
     color: $gc-ink;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-border;
     padding: 0 1;
-    height: 3;
+    height: 1;
 }
 
 Input:focus {
-    border: solid $gc-emerald;
+    border-left: thick $gc-emerald;
     background: $gc-surface;
 }
 
@@ -235,13 +215,13 @@ SelectOverlay > .option-list--option-highlighted {
     text-style: bold;
 }
 
-/* ── [1] Studio View ──────────────────────────────────────────────────────── */
+/* ── [1] Studio View (Airy Bold ASCII Hero + Borderless Editorial Split) ──── */
 
 #studio-hero {
     height: auto;
-    padding: 0 1 1 1;
+    padding: 0 0 1 0;
     margin-bottom: 1;
-    border-bottom: solid $gc-border;
+    background: $gc-canvas;
 }
 
 #studio-columns {
@@ -252,7 +232,7 @@ SelectOverlay > .option-list--option-highlighted {
 #studio-left {
     width: 1.25fr;
     height: 1fr;
-    margin-right: 1;
+    margin-right: 2;
 }
 
 #studio-right {
@@ -262,40 +242,34 @@ SelectOverlay > .option-list--option-highlighted {
 
 CircuitToggleCard {
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-border;
     padding: 1 2;
     height: 1fr;
 }
 
 CircuitToggleCard:focus {
-    border: solid $gc-emerald;
+    border-left: thick $gc-emerald;
 }
 
 QuickActionsList {
-    background: $gc-surface;
-    border: solid $gc-border;
+    background: $gc-canvas;
+    border: none;
+    border-left: thick $gc-border;
     padding: 1 2;
     height: 1fr;
 }
 
 QuickActionsList:focus {
-    border: solid $gc-emerald;
-}
-
-#studio-footnote {
-    height: 1;
-    margin-top: 1;
-    color: $gc-muted;
-    padding: 0 1;
+    border-left: thick $gc-emerald;
 }
 
 /* ── [2] Pairs View ───────────────────────────────────────────────────────── */
 
 #pairs-toolbar {
-    height: 3;
-    background: $gc-surface;
-    border: solid $gc-border;
-    padding: 0 2;
+    height: 1;
+    background: $gc-canvas;
+    padding: 0;
     align-vertical: middle;
     margin-bottom: 1;
 }
@@ -330,7 +304,8 @@ QuickActionsList:focus {
 #pairs-meta-strip {
     height: auto;
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-emerald;
     padding: 1 2;
     margin-bottom: 1;
 }
@@ -338,18 +313,17 @@ QuickActionsList:focus {
 DiffScratchpadWidget {
     height: 1fr;
     width: 1fr;
-    background: $gc-surface;
-    border: solid $gc-border;
-    padding: 1 2;
+    background: $gc-canvas;
+    border: none;
+    padding: 0;
 }
 
 /* ── [3] Circuits View ────────────────────────────────────────────────────── */
 
 #circuits-topbar {
-    height: 3;
-    background: $gc-surface;
-    border: solid $gc-border;
-    padding: 0 2;
+    height: 1;
+    background: $gc-canvas;
+    padding: 0;
     align-vertical: middle;
     margin-bottom: 1;
 }
@@ -374,14 +348,15 @@ DiffScratchpadWidget {
 #circuits-left {
     width: 1.25fr;
     height: 1fr;
-    margin-right: 1;
+    margin-right: 2;
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-border;
     padding: 1 2;
 }
 
 #circuits-left:focus-within {
-    border: solid $gc-emerald;
+    border-left: thick $gc-emerald;
 }
 
 PatchingHeatmapWidget {
@@ -416,24 +391,27 @@ PatchingHeatmapWidget {
 
 #head-inspector-card {
     background: $gc-surface;
-    border: solid $gc-border;
-    padding: 0 2;
+    border: none;
+    border-left: thick $gc-amber;
+    padding: 1 2;
     height: auto;
     margin-bottom: 1;
 }
 
 #probe-summary-card {
     background: $gc-surface;
-    border: solid $gc-border;
-    padding: 0 2;
+    border: none;
+    border-left: thick $gc-border;
+    padding: 1 2;
     height: auto;
     margin-bottom: 1;
 }
 
 #rigor-summary-card {
     background: $gc-surface;
-    border: solid $gc-border;
-    padding: 0 2;
+    border: none;
+    border-left: thick $gc-border;
+    padding: 1 2;
     height: auto;
 }
 
@@ -453,7 +431,8 @@ RigorStripWidget {
     height: 1fr;
     width: 1fr;
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-emerald;
     padding: 1 2;
 }
 
@@ -472,12 +451,13 @@ RigorStripWidget {
     height: 1fr;
     width: 1fr;
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-amber;
     padding: 2 4;
     content-align: center middle;
 }
 
-/* ── [4] Cloud GPU Launcher View ──────────────────────────────────────────── */
+/* ── [4] Cloud GPU Launcher View (GCP · Modal · Colab · Local) ────────────── */
 
 #cloud-columns {
     height: 1fr;
@@ -485,34 +465,54 @@ RigorStripWidget {
 }
 
 #cloud-form-pane {
-    width: 1fr;
+    width: 1.05fr;
     height: 1fr;
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-border;
     padding: 1 2;
-    margin-right: 1;
+    margin-right: 2;
+}
+
+#cloud-form-pane:focus-within {
+    border-left: thick $gc-emerald;
 }
 
 .field-label {
     color: $gc-muted;
     height: 1;
-    margin-top: 0;
+    margin-top: 1;
+    margin-bottom: 0;
 }
 
 .field-label-first {
     color: $gc-muted;
     height: 1;
     margin-top: 0;
+    margin-bottom: 0;
+}
+
+.pill-row {
+    height: auto;
+    width: 1fr;
+    margin-top: 0;
+    margin-bottom: 0;
+}
+
+.pill-row-wrap {
+    height: 2;
+    width: 1fr;
 }
 
 #cloud-output-pane {
-    width: 1.25fr;
+    width: 1.2fr;
     height: 1fr;
 }
 
 #cloud-estimate-card {
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-emerald;
     padding: 1 2;
     height: auto;
     margin-bottom: 1;
@@ -520,8 +520,9 @@ RigorStripWidget {
 
 #cloud-command-card {
     background: $gc-surface;
-    border: solid $gc-border;
-    padding: 0 2 1 2;
+    border: none;
+    border-left: thick $gc-amber;
+    padding: 1 2;
     height: auto;
     margin-bottom: 1;
 }
@@ -537,7 +538,8 @@ RigorStripWidget {
 
 #cloud-log-card {
     background: $gc-surface;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-border;
     padding: 1 2;
     height: 1fr;
 }
@@ -556,7 +558,7 @@ RigorStripWidget {
 ModelRegistryModal,
 LoadManifestModal {
     align: center middle;
-    background: rgba(10, 13, 11, 0.72);
+    background: rgba(10, 13, 11, 0.78);
 }
 
 #modal-box {
@@ -565,7 +567,8 @@ LoadManifestModal {
     height: auto;
     max-height: 86%;
     background: $gc-surface;
-    border: solid $gc-emerald;
+    border: none;
+    border-left: thick $gc-emerald;
     padding: 1 2;
 }
 
@@ -575,7 +578,8 @@ LoadManifestModal {
     height: auto;
     max-height: 80%;
     background: $gc-surface;
-    border: solid $gc-emerald;
+    border: none;
+    border-left: thick $gc-emerald;
     padding: 1 2;
 }
 
@@ -600,21 +604,23 @@ LoadManifestModal {
     margin-top: 1;
 }
 
-/* ── Styled Command Palette (Override Default Textual Palette Chrome) ─────── */
+/* ── Styled Command Palette ───────────────────────────────────────────────── */
 
 CommandPalette {
-    background: rgba(10, 13, 11, 0.72);
+    background: rgba(10, 13, 11, 0.78);
 }
 
 CommandPalette > Vertical {
     background: $gc-surface;
-    border: solid $gc-emerald;
+    border: none;
+    border-left: thick $gc-emerald;
 }
 
 CommandPalette CommandInput {
     background: $gc-elevated;
     color: $gc-ink;
-    border: solid $gc-border;
+    border: none;
+    border-left: thick $gc-border;
 }
 
 CommandPalette CommandList {

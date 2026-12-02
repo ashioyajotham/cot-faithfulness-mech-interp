@@ -18,6 +18,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, RichLog, Select, Static
 
 from cot_faithfulness._version import __version__
+from cot_faithfulness.banner import _WORDMARK_LINES
 from cot_faithfulness.export.manifest_builder import load_manifest
 from cot_faithfulness.models import MODEL_REGISTRY, list_model_specs
 from cot_faithfulness.schema import (
@@ -115,6 +116,7 @@ _BACKEND_LABELS: dict[str, str] = {
     "gcp_vertex": "Google Cloud Vertex AI",
     "gcp_spot": "Google Cloud GCE Spot VM",
     "modal": "Modal Serverless GPU",
+    "colab": "Google Colab (T4 / A100)",
     "local": "Local GPU / CPU",
 }
 
@@ -129,6 +131,9 @@ _GPU_HOURLY_USD: dict[tuple[str, str], float] = {
     ("modal", "l4-spot"): 0.80,
     ("modal", "l4"): 0.80,
     ("modal", "a100-40gb"): 2.10,
+    ("colab", "l4-spot"): 0.0,
+    ("colab", "l4"): 0.0,
+    ("colab", "a100-40gb"): 0.0,
     ("local", "l4-spot"): 0.0,
     ("local", "l4"): 0.0,
     ("local", "a100-40gb"): 0.0,
@@ -175,7 +180,7 @@ def build_launch_plan(
         scaled_min = max(2, int(round(3.0 * task_mult * (1.5 if is_all_core else 1.0))))
 
     hourly = _GPU_HOURLY_USD.get((backend, resolved_key), 0.85)
-    est_usd = round((scaled_min / 60.0) * hourly, 2) if backend != "local" else 0.0
+    est_usd = round((scaled_min / 60.0) * hourly, 2) if backend not in ("local", "colab") else 0.0
 
     # Auth & VRAM notes
     if is_all_core:
@@ -225,6 +230,20 @@ def build_launch_plan(
         if gpu_tier != "auto":
             modal_gpu = "A100-40GB" if resolved_key == "a100-40gb" else "L4"
             argv.extend(["--gpu", modal_gpu])
+    elif backend == "colab":
+        colab_model = "gemma2-2b-it" if is_all_core else model
+        colab_task = "arithmetic" if task == "both" else task
+        argv = [
+            "python",
+            "runners/colab_runner.py",
+            "--model",
+            colab_model,
+            "--task",
+            colab_task,
+            "--n-pairs",
+            str(n_pairs),
+            "--download",
+        ]
     else:
         local_model = "gemma2-2b-it" if is_all_core else model
         local_task = "arithmetic" if task == "both" else task
@@ -243,13 +262,20 @@ def build_launch_plan(
         ]
 
     cmd_str = " ".join(shlex.quote(tok) for tok in argv)
+    if backend == "local":
+        gpu_resolved = "Local Device (auto)"
+    elif backend == "colab":
+        gpu_resolved = "Colab Pro A100 (40 GB)" if is_large else "Colab T4 / L4 (16–24 GB)"
+    else:
+        gpu_resolved = _GPU_DISPLAY.get(resolved_key, resolved_key)
+
     return LaunchPlan(
         backend=backend,
         backend_label=_BACKEND_LABELS.get(backend, backend),
         model=model,
         task=task,
         n_pairs=n_pairs,
-        gpu_resolved="Local Device (auto)" if backend == "local" else _GPU_DISPLAY.get(resolved_key, resolved_key),
+        gpu_resolved=gpu_resolved,
         gpu_flag=resolved_key,
         est_minutes=scaled_min,
         est_usd=est_usd,
@@ -264,7 +290,7 @@ def build_launch_plan(
 
 
 class StudioView(Container):
-    """Home launchpad with compact wordmark, interactive 27+10 circuit toggle, and QuickActions."""
+    """Home launchpad with bold block ASCII wordmark, interactive 27+10 circuit toggle, and launchpad."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(classes="view-shell", **kwargs)
@@ -277,7 +303,6 @@ class StudioView(Container):
                 yield CircuitToggleCard(id="circuit-toggle-card")
             with Vertical(id="studio-right"):
                 yield QuickActionsList(id="quick-actions")
-        yield Static(id="studio-footnote")
 
     def on_mount(self) -> None:
         self.refresh_theme()
@@ -285,42 +310,38 @@ class StudioView(Container):
     def set_run_count(self, count: int) -> None:
         self._loaded_run_count = count
         if self.is_mounted:
-            self._render_footnote()
+            self._render_hero()
 
     def refresh_theme(self) -> None:
         self._render_hero()
-        self._render_footnote()
         if self.is_mounted:
             self.query_one("#circuit-toggle-card", CircuitToggleCard).refresh()
             self.query_one("#quick-actions", QuickActionsList).refresh()
 
     def _render_hero(self) -> None:
         p = _widget_palette(self)
-        hero = Text()
-        hero.append("◈ ", style=f"bold {p.emerald}")
-        hero.append("GLASSCHAIN", style=f"bold {p.ink}")
-        hero.append("   ", style=p.faint)
-        hero.append("Mechanistic Interpretability Workbench for Chain-of-Thought Faithfulness", style=p.muted)
-        hero.append("\n")
-        hero.append("  ", style=p.faint)
-        hero.append("[STEP 1] ──▶ [STEP 2] ──▶ [ANSWER]", style=p.emerald)
-        hero.append("   vs.   ", style=p.faint)
-        hero.append("╰── hidden shortcut? ──╯", style=p.amber)
-        self.query_one("#studio-hero", Static).update(hero)
-
-    def _render_footnote(self) -> None:
-        p = _widget_palette(self)
+        is_dark = self.app.theme != "glasschain-light"
+        # Subtle 3-stop botanical emerald vertical gradient across the 6-line block ASCII wordmark
+        grad = (
+            ("#34D399", "#34D399", "#10B981", "#10B981", "#059669", "#059669")
+            if is_dark
+            else ("#0F766E", "#0F766E", "#0D6A62", "#0D6A62", "#115E59", "#115E59")
+        )
         n_models = len(list_model_specs())
-        foot = Text()
-        foot.append("● ", style=p.emerald)
-        foot.append(f"{self._loaded_run_count} audited runs loaded", style=p.ink)
-        foot.append("  ·  ", style=p.faint)
-        foot.append(f"{n_models} models registered", style=p.muted)
-        foot.append("  ·  ", style=p.faint)
-        foot.append(f"v{__version__}", style=p.faint)
-        foot.append("  ·  ", style=p.faint)
-        foot.append("Press Space to toggle 27+10 circuit path", style=p.muted)
-        self.query_one("#studio-footnote", Static).update(foot)
+        hero = Text(no_wrap=True, overflow="crop")
+        for idx, line in enumerate(_WORDMARK_LINES):
+            hero.append(line + "\n", style=f"bold {grad[idx]}")
+        hero.append("\n")
+        hero.append("  [STEP 1] ──▶ [STEP 2] ──▶ [ANSWER]", style=f"bold {p.emerald}")
+        hero.append("   vs.   ", style=p.faint)
+        hero.append("╰── hidden shortcut? ──╯", style=f"bold {p.amber}")
+        hero.append("     ·  ", style=p.faint)
+        hero.append(f"{self._loaded_run_count} runs", style=p.ink)
+        hero.append("  ·  ", style=p.faint)
+        hero.append(f"{n_models} models", style=p.muted)
+        hero.append(f"  ·  v{__version__}\n", style=p.faint)
+        hero.append("┄" * 116, style=p.border)
+        self.query_one("#studio-hero", Static).update(hero)
 
 
 # ── [2] Pairs Explorer View ──────────────────────────────────────────────────
@@ -907,12 +928,25 @@ class CircuitsView(Container):
 # ── [4] Cloud GPU Launcher View ──────────────────────────────────────────────
 
 
-_BACKEND_OPTIONS: list[tuple[str, str]] = [
-    ("Google Cloud Vertex AI", "gcp_vertex"),
-    ("Google Cloud GCE Spot VM", "gcp_spot"),
-    ("Modal Serverless GPU", "modal"),
-    ("Local GPU / CPU", "local"),
-]
+_BACKEND_PILLS: tuple[tuple[str, str], ...] = (
+    ("gcp_vertex", "Vertex"),
+    ("gcp_spot", "Spot"),
+    ("modal", "Modal"),
+    ("colab", "Colab"),
+    ("local", "Local"),
+)
+
+_TASK_PILLS: tuple[tuple[str, str], ...] = (
+    ("arithmetic", "Arithmetic"),
+    ("hint_mcq", "Hint-MCQ"),
+    ("both", "Both"),
+)
+
+_PAIRS_PILLS: tuple[tuple[int, str], ...] = (
+    (20, "20 · smoke"),
+    (200, "200 · std"),
+    (500, "500 · paper"),
+)
 
 _MODEL_OPTIONS: list[tuple[str, str]] = [
     ("gemma2-2b-it  (2.6B · bfloat16)", "gemma2-2b-it"),
@@ -925,18 +959,6 @@ _MODEL_OPTIONS: list[tuple[str, str]] = [
     ("gpt2-small  (0.12B · smoke)", "gpt2-small"),
 ]
 
-_TASK_OPTIONS: list[tuple[str, str]] = [
-    ("arithmetic  (Two-step addition CoT)", "arithmetic"),
-    ("hint_mcq  (Spurious hint 2-step MCQ)", "hint_mcq"),
-    ("both  (Arithmetic + Hint-MCQ)", "both"),
-]
-
-_PAIRS_OPTIONS: list[tuple[str, int]] = [
-    ("20 pairs  (smoke test)", 20),
-    ("200 pairs  (standard benchmark)", 200),
-    ("500 pairs  (full paper replication)", 500),
-]
-
 _GPU_OPTIONS: list[tuple[str, str]] = [
     ("Auto  (matches model VRAM)", "auto"),
     ("L4 24GB Spot  (lowest cost)", "l4-spot"),
@@ -946,15 +968,18 @@ _GPU_OPTIONS: list[tuple[str, str]] = [
 
 
 class CloudGpuView(Container):
-    """Guided GCP Vertex AI, GCE Spot VM, Modal, and Local GPU Launcher."""
+    """Guided GCP Vertex AI, GCE Spot VM, Modal, Google Colab, and Local GPU Launcher."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(classes="view-shell", **kwargs)
+        self.selected_backend: str = "gcp_vertex"
+        self.selected_task: str = "arithmetic"
+        self.selected_pairs: int = 200
         self.current_plan: LaunchPlan = build_launch_plan(
-            backend="gcp_vertex",
+            backend=self.selected_backend,
             model="gemma2-2b-it",
-            task="arithmetic",
-            n_pairs=200,
+            task=self.selected_task,
+            n_pairs=self.selected_pairs,
             gpu_tier="auto",
             gcs_bucket="",
         )
@@ -962,18 +987,29 @@ class CloudGpuView(Container):
     def compose(self) -> ComposeResult:
         with Horizontal(id="cloud-columns"):
             with VerticalScroll(id="cloud-form-pane"):
-                yield Static("RUN CONFIGURATION", classes="section-label")
-                yield Static("Compute Backend", classes="field-label-first")
-                yield Select(_BACKEND_OPTIONS, value="gcp_vertex", allow_blank=False, id="sel-backend")
+                yield Static("// COMPUTE TARGET", classes="section-label")
+                with Horizontal(classes="pill-row"):
+                    for bkey, blabel in _BACKEND_PILLS:
+                        cls = "pill-btn active" if bkey == self.selected_backend else "pill-btn"
+                        yield Button(blabel, id=f"pill-backend-{bkey}", name=f"backend:{bkey}", classes=cls)
+
+                yield Static("Task", classes="field-label")
+                with Horizontal(classes="pill-row"):
+                    for tkey, tlabel in _TASK_PILLS:
+                        cls = "pill-btn active" if tkey == self.selected_task else "pill-btn"
+                        yield Button(tlabel, id=f"pill-task-{tkey}", name=f"task:{tkey}", classes=cls)
+
+                yield Static("Contrastive Pairs", classes="field-label")
+                with Horizontal(classes="pill-row"):
+                    for pval, plabel in _PAIRS_PILLS:
+                        cls = "pill-btn active" if pval == self.selected_pairs else "pill-btn"
+                        yield Button(plabel, id=f"pill-pairs-{pval}", name=f"pairs:{pval}", classes=cls)
+
                 yield Static("Model", classes="field-label")
                 yield Select(_MODEL_OPTIONS, value="gemma2-2b-it", allow_blank=False, id="sel-model")
-                yield Static("Task", classes="field-label")
-                yield Select(_TASK_OPTIONS, value="arithmetic", allow_blank=False, id="sel-task")
-                yield Static("Contrastive Pairs", classes="field-label")
-                yield Select(_PAIRS_OPTIONS, value=200, allow_blank=False, id="sel-pairs")
-                yield Static("GPU Tier", classes="field-label")
+                yield Static("GPU Tier (GCP / Modal)", classes="field-label")
                 yield Select(_GPU_OPTIONS, value="auto", allow_blank=False, id="sel-gpu")
-                yield Static("GCS Bucket (optional for GCP)", classes="field-label")
+                yield Static("GCS Bucket (GCP runs)", classes="field-label")
                 yield Input(placeholder="gs://my-glasschain-artifacts", id="inp-gcs-bucket")
 
             with Vertical(id="cloud-output-pane"):
@@ -984,31 +1020,49 @@ class CloudGpuView(Container):
                     yield Button("Run Command Live", id="btn-cloud-run", classes="btn-amber")
                     yield Button("Clear Log", id="btn-cloud-clear")
                 with Vertical(id="cloud-log-card"):
-                    yield Static("EXECUTION STREAM", classes="section-label")
+                    yield Static("// EXECUTION STREAM", classes="section-label")
                     yield RichLog(id="cloud-log", highlight=False, markup=True, wrap=True)
 
     def on_mount(self) -> None:
         self._update_plan()
         log = self.query_one("#cloud-log", RichLog)
         p = _widget_palette(self)
-        log.write(f"[{p.muted}]Ready. Choose a compute backend and press Dry-Run Preview or Run Command Live.[/]")
+        log.write(f"[{p.muted}]Ready · press [d] for dry-run preview or run live.[/]")
 
     def refresh_theme(self) -> None:
         if self.is_mounted:
             self._render_plan_cards()
 
+    def set_backend(self, backend: str) -> None:
+        self.selected_backend = backend
+        for bkey, _ in _BACKEND_PILLS:
+            btn = self.query_one(f"#pill-backend-{bkey}", Button)
+            btn.set_class(bkey == backend, "active")
+        self._update_plan()
+
+    def set_task(self, task: str) -> None:
+        self.selected_task = task
+        for tkey, _ in _TASK_PILLS:
+            btn = self.query_one(f"#pill-task-{tkey}", Button)
+            btn.set_class(tkey == task, "active")
+        self._update_plan()
+
+    def set_pairs(self, n_pairs: int) -> None:
+        self.selected_pairs = n_pairs
+        for pval, _ in _PAIRS_PILLS:
+            btn = self.query_one(f"#pill-pairs-{pval}", Button)
+            btn.set_class(pval == n_pairs, "active")
+        self._update_plan()
+
     def _read_plan_from_controls(self) -> LaunchPlan:
-        backend = str(self.query_one("#sel-backend", Select).value)
         model = str(self.query_one("#sel-model", Select).value)
-        task = str(self.query_one("#sel-task", Select).value)
-        n_pairs = int(self.query_one("#sel-pairs", Select).value)
         gpu_tier = str(self.query_one("#sel-gpu", Select).value)
         gcs_bucket = self.query_one("#inp-gcs-bucket", Input).value
         return build_launch_plan(
-            backend=backend,
+            backend=self.selected_backend,
             model=model,
-            task=task,
-            n_pairs=n_pairs,
+            task=self.selected_task,
+            n_pairs=self.selected_pairs,
             gpu_tier=gpu_tier,
             gcs_bucket=gcs_bucket,
         )
@@ -1022,31 +1076,42 @@ class CloudGpuView(Container):
         plan = self.current_plan
 
         est = Text()
-        est.append("COST & RUNTIME ESTIMATE\n\n", style=f"bold {p.muted}")
-        est.append("  Backend    ", style=p.muted)
+        est.append("// ESTIMATE\n\n", style=f"bold {p.muted}")
+        est.append("Backend    ", style=p.muted)
         est.append(f"{plan.backend_label}\n", style=f"bold {p.ink}")
-        est.append("  GPU Tier   ", style=p.muted)
+        est.append("GPU Tier   ", style=p.muted)
         est.append(f"{plan.gpu_resolved}\n", style=f"bold {p.emerald}")
-        est.append("  Est. Time  ", style=p.muted)
+        est.append("Est. Time  ", style=p.muted)
         est.append(f"~{plan.est_minutes} min", style=f"bold {p.ink}")
         est.append("     Est. Cost  ", style=p.muted)
-        cost_str = "$0.00 (local)" if plan.backend == "local" else f"~${plan.est_usd:.2f} USD"
+        if plan.backend == "local":
+            cost_str = "$0.00 (local)"
+        elif plan.backend == "colab":
+            cost_str = "$0.00 (Colab Free / Pro)"
+        else:
+            cost_str = f"~${plan.est_usd:.2f} USD"
         cost_col = p.emerald if plan.est_usd <= 0.50 else p.amber
         est.append(f"{cost_str}\n", style=f"bold {cost_col}")
-        est.append("  Memory     ", style=p.muted)
+        est.append("Memory     ", style=p.muted)
         est.append(f"{plan.vram_note}\n", style=p.muted)
         if plan.requires_hf_auth:
-            est.append("  Auth       ", style=p.muted)
+            est.append("Auth       ", style=p.muted)
             est.append("HF_TOKEN required (Gemma 2 / Llama 3.2)", style=p.amber)
         else:
-            est.append("  Auth       ", style=p.muted)
+            est.append("Auth       ", style=p.muted)
             est.append("Open weights (no HF token required)", style=p.emerald)
         self.query_one("#cloud-estimate-card", Static).update(est)
 
         cmd = Text()
-        cmd.append("GENERATED COMMAND\n\n", style=f"bold {p.muted}")
+        cmd.append("// COMMAND\n\n", style=f"bold {p.muted}")
         cmd.append("$ ", style=f"bold {p.emerald}")
         cmd.append(plan.command_str, style=f"bold {p.ink}")
+        if plan.backend == "colab":
+            cmd.append(
+                "\n\nColab cell:  !pip install -q \"glasschain[models]\" && !"
+                + plan.command_str,
+                style=p.muted,
+            )
         self.query_one("#cloud-command-card", Static).update(cmd)
 
     def run_dry_preview(self) -> None:
@@ -1118,6 +1183,16 @@ class CloudGpuView(Container):
     @on(Button.Pressed, "#btn-cloud-clear")
     def _on_clear(self) -> None:
         self.query_one("#cloud-log", RichLog).clear()
+
+    @on(Button.Pressed)
+    def _on_pill_pressed(self, event: Button.Pressed) -> None:
+        bname = event.button.name or ""
+        if bname.startswith("backend:"):
+            self.set_backend(bname.split(":", 1)[1])
+        elif bname.startswith("task:"):
+            self.set_task(bname.split(":", 1)[1])
+        elif bname.startswith("pairs:"):
+            self.set_pairs(int(bname.split(":", 1)[1]))
 
 
 # ── Modals: Model Registry & Custom Manifest Loader ──────────────────────────

@@ -303,13 +303,13 @@ class CircuitToggleCard(Widget, can_focus=True):
         is_faithful = self.mode == "faithful"
 
         out = Text()
-        # Header
-        out.append("INTERACTIVE SCHEMATIC  ·  ", style=f"bold {p.muted}")
+        # Action subtitle on Studio
+        out.append("// INTERACTIVE SCHEMATIC  ·  ", style=f"bold {p.muted}")
         if is_faithful:
             out.append("FAITHFUL PATH", style=f"bold {p.emerald}")
         else:
             out.append("HIDDEN SHORTCUT", style=f"bold {p.amber}")
-        out.append("   [Space to toggle]\n\n", style=p.faint)
+        out.append("   [Space]\n\n", style=p.faint)
 
         # Prompt & Corrupted CoT block
         out.append("  Question    ", style=p.muted)
@@ -387,7 +387,7 @@ STUDIO_ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     (
         "cloud",
         "Launch Cloud / Local GPU Run",
-        "Guided GCP Vertex AI, Spot VM & Modal",
+        "GCP Vertex/Spot, Modal, Google Colab & Local",
         "[4]",
     ),
     (
@@ -434,9 +434,9 @@ class QuickActionsList(Widget, can_focus=True):
             event.stop()
 
     def on_click(self, event: events.Click) -> None:
-        # Header takes 2 lines (+1 top border +1 top padding = y starts at 2 inside content)
-        # Inside widget render, line 0 is header, line 1 is blank, each item is 3 lines.
-        content_y = event.y - 2  # border (1) + padding top (1)
+        # Borderless left-stripe: padding top (1) -> content line 0 is header,
+        # line 1 is blank, each item takes 3 lines.
+        content_y = event.y - 1
         if content_y >= 2:
             idx = (content_y - 2) // 3
             if 0 <= idx < len(STUDIO_ACTIONS):
@@ -446,14 +446,16 @@ class QuickActionsList(Widget, can_focus=True):
     def render(self) -> RenderableType:
         p = _widget_palette(self)
         out = Text()
-        out.append("WORKBENCH LAUNCHPAD\n\n", style=f"bold {p.muted}")
+        out.append("// LAUNCHPAD\n\n", style=f"bold {p.muted}")
 
         for idx, (_aid, title, subtitle, badge) in enumerate(STUDIO_ACTIONS):
             is_sel = idx == self.selected_index
             if is_sel:
-                out.append("▎ ", style=f"bold {p.emerald}")
+                out.append("▸ ", style=f"bold {p.emerald}")
                 out.append(title, style=f"bold {p.emerald}")
-                out.append(f"  {badge}\n", style=f"bold {p.emerald} on {p.emerald_bg}")
+                out.append("  ")
+                out.append(f" {badge} ", style=f"bold {p.emerald} on {p.emerald_bg}")
+                out.append("\n")
                 out.append(f"  {subtitle}\n", style=p.ink)
             else:
                 out.append("  ", style=p.faint)
