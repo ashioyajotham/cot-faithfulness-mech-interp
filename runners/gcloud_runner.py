@@ -368,7 +368,13 @@ def _build_pip_install_cmd(job: JobSpec) -> str:
         pkg_spec = f"glasschain[models] @ git+{job.git_repo}@{job.git_ref}"
     else:
         pkg_spec = "glasschain[models]"
-    return f"pip install --no-cache-dir {shlex.quote(pkg_spec)}"
+    # Use `uv` inside the GPU container so dependency resolution finishes in ~15s
+    # (avoiding multi-minute pip backtracking on transformers 5.x) while keeping
+    # the container's pre-installed PyTorch/CUDA runtime intact.
+    return (
+        "pip install --no-cache-dir -q uv && "
+        f"uv pip install --system --no-cache {shlex.quote(pkg_spec)} 'transformers>=4.44,<5.0'"
+    )
 
 
 def _build_gcs_upload_block(source_expr: str, dest_uri: str, *, ignore_errors: bool = False) -> str:
