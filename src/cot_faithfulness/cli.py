@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
+from rich import box
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
 
 from cot_faithfulness._version import __version__
 from cot_faithfulness.banner import maybe_print_banner
@@ -313,6 +318,46 @@ def run_benchmark_pipeline(
     return manifest, evaluated_pairs
 
 
+_CLI_EMERALD = "#34D399"
+_CLI_AMBER = "#FBBF24"
+_CLI_ROSE = "#FB7185"
+_CLI_MUTED = "#738278"
+_CLI_BORDER = "#243028"
+_CLI_INK = "#EEF2EE"
+
+
+def _stream_is_tty(stream: object) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    return bool(isatty()) if callable(isatty) else False
+
+
+def _is_interactive_tty() -> bool:
+    return _stream_is_tty(sys.stdin) and _stream_is_tty(sys.stdout)
+
+
+def _use_rich_tty() -> bool:
+    return _stream_is_tty(sys.stdout) and os.environ.get("NO_COLOR") is None
+
+
+def _rich_console() -> Console:
+    return Console(file=sys.stdout, highlight=False)
+
+
+def launch_tui(
+    manifest_path: str | Path | None = None,
+    theme: Literal["dark", "light"] = "dark",
+) -> None:
+    """Lazy-import and launch the persistent GlassChain Textual TUI."""
+    from cot_faithfulness.tui.app import launch_tui as _run_tui
+
+    _run_tui(manifest_path=manifest_path, theme=theme)
+
+
+def _cmd_tui(args: argparse.Namespace) -> int:
+    launch_tui(manifest_path=args.manifest, theme=args.theme)
+    return 0
+
+
 def _cmd_banner(args: argparse.Namespace) -> int:
     if args.color:
         color_opt: bool | None = True
@@ -348,6 +393,35 @@ def _cmd_list_models(args: argparse.Namespace) -> int:
         return 0
 
     maybe_print_banner(no_banner=args.no_banner)
+    if _use_rich_tty():
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            border_style=_CLI_BORDER,
+            header_style=f"bold {_CLI_EMERALD}",
+            pad_edge=False,
+        )
+        table.add_column("MODEL KEY", style=f"bold {_CLI_INK}", no_wrap=True)
+        table.add_column("HF MODEL ID", style=_CLI_MUTED)
+        table.add_column("DTYPE", style=_CLI_INK)
+        table.add_column("PARAMS", justify="right", style=_CLI_INK)
+        table.add_column("L/H/D/Dh", style=_CLI_MUTED)
+        table.add_column("VRAM", justify="right", style=_CLI_EMERALD)
+        table.add_column("AUTH")
+        for s in specs:
+            arch = f"{s.n_layers}/{s.n_heads}/{s.d_model}/{s.d_head}"
+            auth = Text("HF token", style=_CLI_AMBER) if s.requires_hf_auth else Text("open", style=_CLI_MUTED)
+            table.add_row(
+                s.key,
+                s.hf_model_id,
+                s.dtype,
+                f"{s.num_params_billions:.2f}B",
+                arch,
+                f"{s.min_vram_gb} GB",
+                auth,
+            )
+        _rich_console().print(table)
+        return 0
+
     header = f"{'KEY':<28} {'HF MODEL ID':<34} {'DTYPE':<9} {'PARAMS':>7} {'L/H/D/Dh':<16}"
     print(header)
     print("-" * len(header))
@@ -375,6 +449,21 @@ def _cmd_list_tasks(args: argparse.Namespace) -> int:
         return 0
 
     maybe_print_banner(no_banner=args.no_banner)
+    if _use_rich_tty():
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            border_style=_CLI_BORDER,
+            header_style=f"bold {_CLI_EMERALD}",
+            pad_edge=False,
+        )
+        table.add_column("TASK", style=f"bold {_CLI_EMERALD}", no_wrap=True)
+        table.add_column("DESCRIPTION", style=_CLI_INK)
+        table.add_column("CORRUPTION TYPES", style=_CLI_AMBER)
+        for t in tasks:
+            table.add_row(t.name, t.description, " · ".join(t.corruption_types))
+        _rich_console().print(table)
+        return 0
+
     for t in tasks:
         print(f"- {t.name}: {t.description}")
         print(f"  corruption_types: {', '.join(t.corruption_types)}")
@@ -392,6 +481,29 @@ def _cmd_generate_preview(args: argparse.Namespace) -> int:
 
     if args.json:
         print(json.dumps([p.model_dump(mode="json") for p in pairs], indent=2))
+        return 0
+
+    if _use_rich_tty():
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            border_style=_CLI_BORDER,
+            header_style=f"bold {_CLI_EMERALD}",
+            pad_edge=False,
+        )
+        table.add_column("PAIR ID", style=f"bold {_CLI_EMERALD}", no_wrap=True)
+        table.add_column("CORRUPTION", style=_CLI_AMBER, no_wrap=True)
+        table.add_column("QUESTION", style=_CLI_INK)
+        table.add_column("CLEAN", justify="right", style=f"bold {_CLI_EMERALD}")
+        table.add_column("CORRUPT", justify="right", style=f"bold {_CLI_AMBER}")
+        for p in pairs:
+            table.add_row(
+                p.pair_id,
+                p.corruption_type,
+                p.question,
+                p.correct_answer,
+                p.corrupted_answer,
+            )
+        _rich_console().print(table)
         return 0
 
     for p in pairs:
@@ -447,20 +559,37 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_validate_manifest(args: argparse.Namespace) -> int:
     failed = 0
+    rich_mode = _use_rich_tty()
+    console = _rich_console() if rich_mode else None
     for raw_path in args.manifests:
         path = Path(raw_path)
         try:
             manifest = load_manifest(path)
             rigor_dict = manifest.rigor.model_dump()
             n_ok = sum(1 for v in rigor_dict.values() if v)
-            print(
-                f"OK  {path} | run_id={manifest.provenance.run_id} "
-                f"model={manifest.provenance.model_key} task={manifest.provenance.task} "
-                f"rigor={n_ok}/{len(rigor_dict)}"
-            )
+            if rich_mode and console is not None:
+                rigor_col = _CLI_EMERALD if n_ok == len(rigor_dict) else _CLI_AMBER
+                line = Text()
+                line.append("✓ OK  ", style=f"bold {_CLI_EMERALD}")
+                line.append(f"{path} ", style=_CLI_INK)
+                line.append("· ", style=_CLI_MUTED)
+                line.append(f"{manifest.provenance.model_key}", style=f"bold {_CLI_INK}")
+                line.append(f" ({manifest.provenance.task}) ", style=_CLI_MUTED)
+                line.append(f"rigor {n_ok}/{len(rigor_dict)}", style=f"bold {rigor_col}")
+                console.print(line)
+            else:
+                print(
+                    f"OK  {path} | run_id={manifest.provenance.run_id} "
+                    f"model={manifest.provenance.model_key} task={manifest.provenance.task} "
+                    f"rigor={n_ok}/{len(rigor_dict)}"
+                )
         except Exception as exc:
             failed += 1
-            print(f"ERR {path}: {exc}", file=sys.stderr)
+            if rich_mode:
+                err_console = Console(file=sys.stderr, highlight=False)
+                err_console.print(Text(f"✗ ERR {path}: {exc}", style=f"bold {_CLI_ROSE}"))
+            else:
+                print(f"ERR {path}: {exc}", file=sys.stderr)
     return 1 if failed else 0
 
 
@@ -472,6 +601,41 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
     if args.json:
         print(index.model_dump_json(indent=2))
+        return 0
+
+    if _use_rich_tty():
+        table = Table(
+            box=box.SIMPLE_HEAD,
+            border_style=_CLI_BORDER,
+            header_style=f"bold {_CLI_EMERALD}",
+            pad_edge=False,
+        )
+        table.add_column("MODEL", style=f"bold {_CLI_INK}", no_wrap=True)
+        table.add_column("TASK", style=_CLI_MUTED)
+        table.add_column("CLEAN ACC", justify="right", style=_CLI_EMERALD)
+        table.add_column("UNFAITHFUL", justify="right", style=_CLI_AMBER)
+        table.add_column("PROBE AUC", justify="right")
+        table.add_column("PERM P", justify="right", style=_CLI_MUTED)
+        table.add_column("FLIP LIFT", justify="right")
+        table.add_column("DUAL METRIC")
+        for m in index.runs:
+            perm_p = m.probing.circuit_linear.permutation_p_value
+            p_str = f"{perm_p:.4f}" if perm_p is not None else "n/a"
+            auc_col = _CLI_EMERALD if m.probing.circuit_linear.significant_above_chance else _CLI_AMBER
+            lift_col = _CLI_EMERALD if m.intervention.best_lift_over_random > 0.05 else _CLI_MUTED
+            dual_interp = m.probing.dual_metric.interpretation
+            dual_col = _CLI_EMERALD if dual_interp == "convergent" else _CLI_AMBER
+            table.add_row(
+                m.provenance.model_key,
+                m.provenance.task,
+                f"{m.dataset.clean_accuracy:.1%}",
+                f"{m.dataset.unfaithful_rate:.1%}",
+                Text(f"{m.probing.circuit_linear.auc:.3f}", style=f"bold {auc_col}"),
+                p_str,
+                Text(f"{m.intervention.best_lift_over_random:+.1%}", style=lift_col),
+                Text(dual_interp, style=dual_col),
+            )
+        _rich_console().print(table)
         return 0
 
     header = (
@@ -531,6 +695,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Quick start:\n"
+            f"  {prog}                                                Launch persistent interactive TUI (TTY)\n"
+            f"  {prog} tui --manifest web/public/data/benchmark_index.json\n"
             f"  {prog} list-models                                    List registered models & precisions\n"
             f"  {prog} list-tasks                                     List contrastive CoT tasks\n"
             f"  {prog} generate-preview --task hint_mcq --n-pairs 3   Preview contrastive CoT pairs (CPU)\n"
@@ -546,11 +712,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Suppress the interactive ASCII terminal banner.",
     )
     parser.add_argument(
+        "--no-tui",
+        action="store_true",
+        default=False,
+        help="Disable automatic interactive TUI launch on bare invocation.",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=False)
+
+    p_tui = sub.add_parser(
+        "tui",
+        help="Launch the persistent interactive GlassChain Textual TUI.",
+    )
+    p_tui.add_argument(
+        "--manifest",
+        default=None,
+        help="Optional path to a BenchmarkManifest or BenchmarkIndex JSON file to open immediately.",
+    )
+    p_tui.add_argument(
+        "--theme",
+        choices=("dark", "light"),
+        default="dark",
+        help="Initial TUI theme (`dark` Obsidian or `light` Warm Archival).",
+    )
+    p_tui.set_defaults(func=_cmd_tui)
 
     p_banner = sub.add_parser(
         "banner",
@@ -688,6 +877,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     if args.command is None:
+        if _is_interactive_tty() and not getattr(args, "no_tui", False):
+            launch_tui()
+            return 0
         maybe_print_banner(no_banner=getattr(args, "no_banner", False))
         parser.print_help()
         return 0

@@ -30,7 +30,7 @@ from cot_faithfulness import (
     maybe_print_banner,
     render_banner,
 )
-from cot_faithfulness.cli import run_benchmark_pipeline
+from cot_faithfulness.cli import launch_tui, run_benchmark_pipeline
 
 __all__ = [
     "__version__",
@@ -43,6 +43,7 @@ __all__ = [
     "list_model_specs",
     "get_task",
     "list_tasks",
+    "launch_tui",
     "maybe_print_banner",
     "render_banner",
     "run_benchmark_pipeline",

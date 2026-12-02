@@ -348,11 +348,68 @@ def test_end_to_end_pipeline_manifest_compare_and_hf_dry_run(
 def test_bare_cli_invocation_prints_help_and_exits_zero(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Running bare `glasschain` without arguments prints quick-start help and exits 0."""
+    """Running bare `glasschain` in non-TTY / CI mode prints quick-start help and exits 0 (never hangs)."""
     rc = main([])
     assert rc == 0
     captured = capsys.readouterr()
     assert "Quick start:" in captured.out
     assert "list-models" in captured.out
     assert captured.err == ""
+
+
+def test_bare_cli_interactive_tty_launches_tui_and_respects_no_tui(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Bare `glasschain` launches persistent TUI on interactive TTY unless `--no-tui` is set."""
+    launched: list[tuple[object, object]] = []
+
+    def _fake_launch(manifest_path: object = None, theme: object = "dark") -> None:
+        launched.append((manifest_path, theme))
+
+    monkeypatch.setattr(cli, "launch_tui", _fake_launch)
+    monkeypatch.setattr(cli, "_is_interactive_tty", lambda: True)
+
+    # Interactive bare invocation -> launches TUI
+    assert main([]) == 0
+    assert launched == [(None, "dark")]
+
+    # Interactive with `--no-tui` -> prints help & exits 0 without launching TUI
+    launched.clear()
+    assert main(["--no-tui", "--no-banner"]) == 0
+    assert launched == []
+    out = capsys.readouterr().out
+    assert "Quick start:" in out
+
+    # Explicit `glasschain tui --manifest foo.json --theme light` -> forwards args
+    assert main(["tui", "--manifest", "foo.json", "--theme", "light"]) == 0
+    assert launched == [("foo.json", "light")]
+
+
+def test_cli_rich_tty_subcommands_render_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct subcommands render sleek Rich tables on TTY without ugly `-----` dashed rules."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    tty_out = _FakeTTYStream(tty=True)
+    monkeypatch.setattr(cli.sys, "stdout", tty_out)
+
+    assert main(["--no-banner", "list-models"]) == 0
+    models_text = tty_out.getvalue()
+    assert "gemma2-2b-it" in models_text
+    assert "----------" not in models_text
+
+    tty_out2 = _FakeTTYStream(tty=True)
+    monkeypatch.setattr(cli.sys, "stdout", tty_out2)
+    assert main(["--no-banner", "list-tasks"]) == 0
+    tasks_text = tty_out2.getvalue()
+    assert "arithmetic" in tasks_text
+    assert "hint_mcq" in tasks_text
+
+    tty_out3 = _FakeTTYStream(tty=True)
+    monkeypatch.setattr(cli.sys, "stdout", tty_out3)
+    assert main(["--no-banner", "generate-preview", "--task", "arithmetic", "--n-pairs", "2"]) == 0
+    prev_text = tty_out3.getvalue()
+    assert "arith_0000" in prev_text
+
 
