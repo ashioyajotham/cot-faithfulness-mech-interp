@@ -403,6 +403,10 @@ def build_container_script(job: JobSpec) -> str:
         "set -euo pipefail",
         'export TOKENIZERS_PARALLELISM="false"',
         'export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"',
+        'export OPENBLAS_NUM_THREADS="1"',
+        'export OMP_NUM_THREADS="1"',
+        'export MKL_NUM_THREADS="1"',
+        'export NUMEXPR_NUM_THREADS="1"',
         'export HF_HOME="/tmp/hf_cache"',
         "mkdir -p /tmp/glasschain_out /tmp/hf_cache",
         'echo "[glasschain] Starting Vertex AI job: ' + job.display_name + '"',
@@ -431,6 +435,10 @@ def build_vertex_job_config(
     env_vars: list[dict[str, str]] = [
         {"name": "TOKENIZERS_PARALLELISM", "value": "false"},
         {"name": "PYTORCH_CUDA_ALLOC_CONF", "value": "expandable_segments:True"},
+        {"name": "OPENBLAS_NUM_THREADS", "value": "1"},
+        {"name": "OMP_NUM_THREADS", "value": "1"},
+        {"name": "MKL_NUM_THREADS", "value": "1"},
+        {"name": "NUMEXPR_NUM_THREADS", "value": "1"},
         {"name": "HF_HOME", "value": "/tmp/hf_cache"},
     ]
     if hf_token:
@@ -628,6 +636,10 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 
 export TOKENIZERS_PARALLELISM="false"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export OPENBLAS_NUM_THREADS="1"
+export OMP_NUM_THREADS="1"
+export MKL_NUM_THREADS="1"
+export NUMEXPR_NUM_THREADS="1"
 export HF_HOME="/tmp/hf_cache"
 {hf_export_line}
 cleanup() {{

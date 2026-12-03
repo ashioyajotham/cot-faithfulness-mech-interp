@@ -165,6 +165,10 @@ def run_benchmark_pipeline(
         n_bootstrap=n_bootstrap,
         seed=seed,
     )
+    _log(
+        f"[3/5]   circuit_linear done: auc={circuit_linear.auc:.3f} "
+        f"(p={circuit_linear.permutation_p_value:.4f})"
+    )
     full_stream_linear, _, _ = evaluate_probe_cv(
         full_stream_X if full_stream_X.size else np.zeros((len(valid_pairs), 1)),
         y,
@@ -176,6 +180,7 @@ def run_benchmark_pipeline(
         n_bootstrap=n_bootstrap,
         seed=seed + 1,
     )
+    _log(f"[3/5]   full_stream_linear done: auc={full_stream_linear.auc:.3f}")
 
     full_stream_mlp = None
     if include_mlp_probe and full_stream_X.size:
@@ -191,6 +196,7 @@ def run_benchmark_pipeline(
             compute_mdl=False,
             seed=seed + 2,
         )
+        _log(f"[3/5]   full_stream_mlp done: auc={full_stream_mlp.auc:.3f}")
 
     surface_baseline = (
         evaluate_surface_corruption_baseline(

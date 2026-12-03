@@ -13,11 +13,13 @@ Fixes v1 probing bugs:
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
+from joblib import Parallel, delayed
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, roc_auc_score
@@ -56,7 +58,9 @@ def _build_pipeline(
         steps: list[tuple[str, object]] = [("scaler", StandardScaler())]
         max_pca = min(64, max(1, n_train - 1), n_features)
         if n_features > max_pca:
-            steps.append(("pca", PCA(n_components=max_pca, random_state=seed)))
+            steps.append(
+                ("pca", PCA(n_components=max_pca, svd_solver="randomized", random_state=seed))
+            )
         steps.append(
             (
                 "clf",
@@ -81,6 +85,39 @@ def _effective_n_splits(y: np.ndarray, groups: np.ndarray, requested: int) -> in
         return 0
     min_groups = min(class_group_counts)
     return min(requested, min_groups)
+
+
+def _gram_project_fold(
+    X_tr_s: np.ndarray,
+    X_te_s: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact Representer-Theorem projection for L2 logistic regression when `d > n_train`.
+
+    Because L2-regularized weights `w` lie strictly in `rowspan(X_tr_s)`, fitting on
+    `Z_tr = U * sqrt(lam)` (dimension `r <= n_train`) produces identical probabilities,
+    AUCs, and reconstructed weights `w = X_tr_s.T @ (U * (coef / sqrt(lam)))` while
+    avoiding O(d) L-BFGS iterations when `d >> n_train` (e.g. d=14336, n=400).
+    """
+    K = X_tr_s @ X_tr_s.T  # [n_tr, n_tr]
+    eigvals, eigvecs = np.linalg.eigh(K)
+    max_eig = float(eigvals[-1]) if eigvals.size else 0.0
+    tol = max(1e-10, 1e-12 * max(1.0, max_eig))
+    keep = eigvals > tol
+    if not np.any(keep):
+        r = 1
+        return (
+            np.zeros((X_tr_s.shape[0], r), dtype=np.float64),
+            np.zeros((X_te_s.shape[0], r), dtype=np.float64),
+            np.zeros((X_tr_s.shape[0], r), dtype=np.float64),
+            np.ones((r,), dtype=np.float64),
+        )
+    vals = eigvals[keep]
+    vecs = eigvecs[:, keep]  # [n_tr, r]
+    sqrt_vals = np.sqrt(vals)
+    inv_sqrt = 1.0 / sqrt_vals
+    Z_tr = vecs * sqrt_vals  # [n_tr, r]
+    Z_te = (X_te_s @ X_tr_s.T) @ (vecs * inv_sqrt)  # [n_te, r]
+    return Z_tr, Z_te, vecs, inv_sqrt
 
 
 def _select_inner_c(
@@ -110,6 +147,8 @@ def _select_inner_c(
     scaler = StandardScaler()
     X_tr_s = scaler.fit_transform(X_train[tr_i])
     X_va_s = scaler.transform(X_train[va_i])
+    if X_tr_s.shape[1] > X_tr_s.shape[0]:
+        X_tr_s, X_va_s, _, _ = _gram_project_fold(X_tr_s, X_va_s)
     y_tr_i = y_train[tr_i]
     y_va_i = y_train[va_i]
 
@@ -148,6 +187,7 @@ def _run_cv_oof(
     n_splits: int,
     seed: int,
     tune_c: bool = True,
+    need_coef: bool = True,
 ) -> tuple[np.ndarray, list[float], list[float], list[float], np.ndarray | None]:
     cv = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     oof_probs = np.full(y.shape[0], 0.5, dtype=np.float64)
@@ -174,24 +214,46 @@ def _run_cv_oof(
             else:
                 c_val = float(c_grid[0])
             chosen_cs.append(c_val)
+
+            if X.shape[1] > len(tr_idx):
+                scaler = StandardScaler()
+                X_tr_s = scaler.fit_transform(X[tr_idx])
+                X_te_s = scaler.transform(X[te_idx])
+                Z_tr, Z_te, vecs, inv_sqrt = _gram_project_fold(X_tr_s, X_te_s)
+                clf = LogisticRegression(
+                    C=c_val,
+                    class_weight="balanced",
+                    max_iter=1000,
+                    random_state=seed + fold_idx,
+                )
+                clf.fit(Z_tr, y_tr)
+                fold_probs = clf.predict_proba(Z_te)[:, 1]
+                if need_coef:
+                    alpha = vecs @ (clf.coef_[0] * inv_sqrt)
+                    w = alpha @ X_tr_s
+                    coef_accum.append(np.abs(w))
+            else:
+                pipe = _build_pipeline(
+                    model_type, c_val, len(tr_idx), X.shape[1], seed=seed + fold_idx
+                )
+                pipe.fit(X[tr_idx], y_tr)
+                fold_probs = pipe.predict_proba(X[te_idx])[:, 1]
+                if need_coef:
+                    coef = np.abs(pipe.named_steps["clf"].coef_[0])
+                    coef_accum.append(coef)
         else:
             c_val = 1.0
+            pipe = _build_pipeline(
+                model_type, c_val, len(tr_idx), X.shape[1], seed=seed + fold_idx
+            )
+            pipe.fit(X[tr_idx], y_tr)
+            fold_probs = pipe.predict_proba(X[te_idx])[:, 1]
 
-        pipe = _build_pipeline(
-            model_type, c_val, len(tr_idx), X.shape[1], seed=seed + fold_idx
-        )
-        pipe.fit(X[tr_idx], y_tr)
-        fold_probs = pipe.predict_proba(X[te_idx])[:, 1]
         oof_probs[te_idx] = fold_probs
-
         fold_preds = (fold_probs >= 0.5).astype(int)
         fold_accs.append(float(accuracy_score(y_te, fold_preds)))
         if len(np.unique(y_te)) == 2:
             fold_aucs.append(float(roc_auc_score(y_te, fold_probs)))
-
-        if model_type == "linear":
-            coef = np.abs(pipe.named_steps["clf"].coef_[0])
-            coef_accum.append(coef)
 
     mean_abs_coef = np.mean(np.stack(coef_accum, axis=0), axis=0) if coef_accum else None
     return oof_probs, fold_aucs, fold_accs, chosen_cs, mean_abs_coef
@@ -361,16 +423,15 @@ def evaluate_probe_cv(
 
     if n_permutations > 0:
         rng_perm = np.random.default_rng(seed + 10_000)
-        perm_aucs: list[float] = []
-        perm_accs: list[float] = []
+        perm_labels = [
+            _permute_group_labels(y_arr, groups_arr, rng_perm)
+            for _ in range(n_permutations)
+        ]
 
-        for p_idx in range(n_permutations):
-            y_perm = _permute_group_labels(y_arr, groups_arr, rng_perm)
+        def _eval_one_perm(p_idx: int, y_perm: np.ndarray) -> tuple[float, float]:
             p_splits = _effective_n_splits(y_perm, groups_arr, requested=eff_splits)
             if p_splits < 2:
-                perm_aucs.append(0.5)
-                perm_accs.append(majority_acc)
-                continue
+                return 0.5, majority_acc
             p_oof, _, _, _, _ = _run_cv_oof(
                 X_arr,
                 y_perm,
@@ -380,9 +441,29 @@ def evaluate_probe_cv(
                 n_splits=p_splits,
                 seed=seed + 20_000 + p_idx,
                 tune_c=active_tune_c,
+                need_coef=False,
             )
-            perm_aucs.append(float(roc_auc_score(y_perm, p_oof)))
-            perm_accs.append(float(accuracy_score(y_perm, (p_oof >= 0.5).astype(int))))
+            return (
+                float(roc_auc_score(y_perm, p_oof)),
+                float(accuracy_score(y_perm, (p_oof >= 0.5).astype(int))),
+            )
+
+        # Thread-based parallelism (CUDA-safe: never forks) gives ~3-4x speedup
+        # when OPENBLAS_NUM_THREADS=1 on multi-vCPU hosts for high-dim probes.
+        n_workers = min(4, os.cpu_count() or 1)
+        if n_workers > 1 and n_permutations >= 10 and feature_dim >= 64:
+            perm_results = Parallel(n_jobs=n_workers, prefer="threads")(
+                delayed(_eval_one_perm)(p_idx, y_perm)
+                for p_idx, y_perm in enumerate(perm_labels)
+            )
+        else:
+            perm_results = [
+                _eval_one_perm(p_idx, y_perm)
+                for p_idx, y_perm in enumerate(perm_labels)
+            ]
+
+        perm_aucs = [res[0] for res in perm_results]
+        perm_accs = [res[1] for res in perm_results]
 
         ctrl_acc_mean = float(np.mean(perm_accs))
         ctrl_acc_std = float(np.std(perm_accs, ddof=1)) if len(perm_accs) > 1 else 0.0
