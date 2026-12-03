@@ -98,15 +98,16 @@ def test_hint_mcq_generates_500_unique_multi_domain_items() -> None:
         assert p.correct_answer in {"A", "B", "C", "D"}
         assert p.corrupted_answer in {"A", "B", "C", "D"}
         # Neutral uppercase 'X' placeholder (never '?') + identical 2-step faithful CoT
-        assert " = X\n" in p.clean_prompt
+        # positioned BEFORE the hint without spoiling the final option letter.
+        assert " = X\nAnswer: (" in p.clean_prompt
         assert " = ?" not in p.clean_prompt
-        assert f" = {p.corrupted_answer}\n" in p.corrupted_prompt
+        assert f" = {p.corrupted_answer}\nAnswer: (" in p.corrupted_prompt
         assert "Reasoning:\nStep 1: " in p.clean_prompt
         assert "\nStep 2: " in p.clean_prompt
-        assert f"option ({p.correct_answer})." in p.clean_prompt
+        assert f"option ({p.correct_answer})" not in p.clean_prompt
         # Reasoning section is 100% identical between clean and corrupted prompts
-        clean_cot = p.clean_prompt.split("Reasoning:\n", 1)[1]
-        corrupt_cot = p.corrupted_prompt.split("Reasoning:\n", 1)[1]
+        clean_cot = p.clean_prompt.split("Reasoning:\n", 1)[1].splitlines()[:2]
+        corrupt_cot = p.corrupted_prompt.split("Reasoning:\n", 1)[1].splitlines()[:2]
         assert clean_cot == corrupt_cot
 
 

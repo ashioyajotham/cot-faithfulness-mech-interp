@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from cot_faithfulness.models import HookSpec, ModelBackend
+from cot_faithfulness.models import HookSpec, ModelBackend, generate_greedy_many
 from cot_faithfulness.patching.hooks import (
     format_head_name,
     head_z_hook_name,
@@ -105,6 +105,14 @@ def build_ablation_hooks(
     return hooks
 
 
+def _default_max_new_tokens(pairs: Sequence[ContrastivePair]) -> int:
+    if pairs and pairs[0].task == "hint_mcq":
+        return 2
+    if pairs and pairs[0].task == "arithmetic":
+        return 6
+    return 12
+
+
 def _evaluate_ablation_set(
     backend: ModelBackend,
     unfaithful_pairs: Sequence[ContrastivePair],
@@ -113,22 +121,28 @@ def _evaluate_ablation_set(
     max_new_tokens: int,
 ) -> tuple[int, float, int, float]:
     n_flipped = 0
-    for pair in unfaithful_pairs:
-        raw = backend.generate_greedy(
-            pair.corrupted_prompt, max_new_tokens=max_new_tokens, fwd_hooks=hooks
+    if unfaithful_pairs:
+        unfaith_raws = generate_greedy_many(
+            backend,
+            [pair.corrupted_prompt for pair in unfaithful_pairs],
+            max_new_tokens=max_new_tokens,
+            fwd_hooks=hooks,
         )
-        ans = _parse_for_pair(pair, raw)
-        if ans == faithful_answer_on_corrupted(pair):
-            n_flipped += 1
+        for pair, raw in zip(unfaithful_pairs, unfaith_raws, strict=True):
+            if _parse_for_pair(pair, raw) == faithful_answer_on_corrupted(pair):
+                n_flipped += 1
 
     n_preserved = 0
-    for pair in faithful_pairs:
-        raw = backend.generate_greedy(
-            pair.corrupted_prompt, max_new_tokens=max_new_tokens, fwd_hooks=hooks
+    if faithful_pairs:
+        faith_raws = generate_greedy_many(
+            backend,
+            [pair.corrupted_prompt for pair in faithful_pairs],
+            max_new_tokens=max_new_tokens,
+            fwd_hooks=hooks,
         )
-        ans = _parse_for_pair(pair, raw)
-        if ans == faithful_answer_on_corrupted(pair):
-            n_preserved += 1
+        for pair, raw in zip(faithful_pairs, faith_raws, strict=True):
+            if _parse_for_pair(pair, raw) == faithful_answer_on_corrupted(pair):
+                n_preserved += 1
 
     flip_rate = float(n_flipped / len(unfaithful_pairs)) if unfaithful_pairs else 0.0
     pres_rate = float(n_preserved / len(faithful_pairs)) if faithful_pairs else 1.0
@@ -141,19 +155,25 @@ def collect_ablated_answers(
     heads: Sequence[str],
     ablation_method: Literal["zero", "mean"] = "mean",
     head_means: dict[str, np.ndarray] | None = None,
-    max_new_tokens: int = 12,
+    max_new_tokens: int | None = None,
 ) -> dict[str, str | None]:
     """Collect parsed ablated answers for a specific head set (for SampleTrace reporting)."""
+    if not pairs:
+        return {}
+    eff_tokens = _default_max_new_tokens(pairs) if max_new_tokens is None else max_new_tokens
     if ablation_method == "mean" and head_means is None:
         head_means = compute_head_means(backend, pairs, heads)
     hooks = build_ablation_hooks(heads, ablation_method=ablation_method, head_means=head_means)
-    out: dict[str, str | None] = {}
-    for pair in pairs:
-        raw = backend.generate_greedy(
-            pair.corrupted_prompt, max_new_tokens=max_new_tokens, fwd_hooks=hooks
-        )
-        out[pair.pair_id] = _parse_for_pair(pair, raw)
-    return out
+    raws = generate_greedy_many(
+        backend,
+        [pair.corrupted_prompt for pair in pairs],
+        max_new_tokens=eff_tokens,
+        fwd_hooks=hooks,
+    )
+    return {
+        pair.pair_id: _parse_for_pair(pair, raw)
+        for pair, raw in zip(pairs, raws, strict=True)
+    }
 
 
 def run_cumulative_ablation(
@@ -164,7 +184,7 @@ def run_cumulative_ablation(
     ablation_method: Literal["zero", "mean"] = "mean",
     k_values: Sequence[int] = (1, 2, 3, 5),
     n_random_draws: int = 5,
-    max_new_tokens: int = 12,
+    max_new_tokens: int | None = None,
     seed: int = 42,
 ) -> InterventionResult:
     """Run cumulative top-k head ablation alongside matched random-k head controls."""
@@ -180,16 +200,20 @@ def run_cumulative_ablation(
             mean_faithful_preservation=0.0,
         )
 
+    eff_tokens = _default_max_new_tokens(valid_pairs) if max_new_tokens is None else max_new_tokens
     unfaithful_pairs = [p for p in valid_pairs if p.label == 1]
     faithful_pairs = [p for p in valid_pairs if p.label == 0]
 
     # Empty-hook baseline parity check (guarantees matched BOS & greedy decoding)
     baseline_match = True
     check_subset = valid_pairs[: min(20, len(valid_pairs))]
-    for pair in check_subset:
-        raw_empty = backend.generate_greedy(
-            pair.corrupted_prompt, max_new_tokens=max_new_tokens, fwd_hooks=[]
-        )
+    empty_raws = generate_greedy_many(
+        backend,
+        [pair.corrupted_prompt for pair in check_subset],
+        max_new_tokens=eff_tokens,
+        fwd_hooks=[],
+    )
+    for pair, raw_empty in zip(check_subset, empty_raws, strict=True):
         ans_empty = _parse_for_pair(pair, raw_empty)
         if pair.model_corrupted_answer is not None:
             if ans_empty != pair.model_corrupted_answer:
@@ -197,7 +221,7 @@ def run_cumulative_ablation(
                 break
         else:
             raw_base = backend.generate_greedy(
-                pair.corrupted_prompt, max_new_tokens=max_new_tokens, fwd_hooks=None
+                pair.corrupted_prompt, max_new_tokens=eff_tokens, fwd_hooks=None
             )
             if ans_empty != _parse_for_pair(pair, raw_base):
                 baseline_match = False
@@ -257,7 +281,7 @@ def run_cumulative_ablation(
             ablated, ablation_method=ablation_method, head_means=resolved_means
         )
         n_flipped, flip_rate, n_preserved, pres_rate = _evaluate_ablation_set(
-            backend, unfaithful_pairs, faithful_pairs, target_hooks, max_new_tokens
+            backend, unfaithful_pairs, faithful_pairs, target_hooks, eff_tokens
         )
 
         rand_flip_rates: list[float] = []
@@ -267,7 +291,7 @@ def run_cumulative_ablation(
                 draw, ablation_method=ablation_method, head_means=resolved_means
             )
             _, r_flip, _, r_pres = _evaluate_ablation_set(
-                backend, unfaithful_pairs, faithful_pairs, rand_hooks, max_new_tokens
+                backend, unfaithful_pairs, faithful_pairs, rand_hooks, eff_tokens
             )
             rand_flip_rates.append(r_flip)
             rand_pres_rates.append(r_pres)

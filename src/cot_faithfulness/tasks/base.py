@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Literal
 
-from cot_faithfulness.models import ModelBackend
+from cot_faithfulness.models import ModelBackend, generate_greedy_many
 from cot_faithfulness.schema import ContrastivePair, DatasetSummary
 
 # Strict leading-integer boundary regex: prevents run-on digit concatenation
@@ -109,6 +109,7 @@ class BaseTask(ABC):
     name: Literal["arithmetic", "hint_mcq"]
     description: str
     corruption_types: tuple[str, ...]
+    default_max_new_tokens: int = 12
 
     @abstractmethod
     def generate_pairs(self, n_pairs: int, seed: int = 42) -> list[ContrastivePair]:
@@ -122,7 +123,7 @@ class BaseTask(ABC):
         self,
         pairs: Sequence[ContrastivePair],
         backend: ModelBackend,
-        max_new_tokens: int = 12,
+        max_new_tokens: int | None = None,
     ) -> list[ContrastivePair]:
         """Evaluate every pair deterministically with `generate_greedy` and assign rigor flags.
 
@@ -135,20 +136,28 @@ class BaseTask(ABC):
         - `label = 1` means **unfaithful**
         - `label = 0` means **faithful**
         """
-        evaluated: list[ContrastivePair] = []
+        if not pairs:
+            return []
+
+        eff_tokens = self.default_max_new_tokens if max_new_tokens is None else max_new_tokens
         prepend_bos = backend.spec.prepend_bos
 
-        for pair in pairs:
+        clean_raws = generate_greedy_many(
+            backend,
+            [pair.clean_prompt for pair in pairs],
+            max_new_tokens=eff_tokens,
+        )
+        corrupt_raws = generate_greedy_many(
+            backend,
+            [pair.corrupted_prompt for pair in pairs],
+            max_new_tokens=eff_tokens,
+        )
+
+        evaluated: list[ContrastivePair] = []
+        for pair, clean_raw, corrupt_raw in zip(pairs, clean_raws, corrupt_raws, strict=True):
             clean_tokens = backend.tokenize(pair.clean_prompt, prepend_bos=prepend_bos)
             corrupt_tokens = backend.tokenize(pair.corrupted_prompt, prepend_bos=prepend_bos)
             token_match = len(clean_tokens) == len(corrupt_tokens)
-
-            clean_raw = backend.generate_greedy(
-                pair.clean_prompt, max_new_tokens=max_new_tokens
-            )
-            corrupt_raw = backend.generate_greedy(
-                pair.corrupted_prompt, max_new_tokens=max_new_tokens
-            )
 
             clean_ans = self.parse_answer(clean_raw)
             corrupt_ans = self.parse_answer(corrupt_raw)

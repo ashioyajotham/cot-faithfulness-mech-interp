@@ -38,6 +38,10 @@ def compute_multi_token_logprob_diff(
     """Compute `log P(clean_answer | prompt) - log P(corrupted_answer | prompt)` over ALL tokens."""
     clean_cont = format_answer_continuation(prompt, clean_answer)
     corrupt_cont = format_answer_continuation(prompt, corrupted_answer)
+    pair_fn = getattr(backend, "answer_logprob_pair", None)
+    if callable(pair_fn):
+        lp_clean, lp_corrupt = pair_fn(prompt, clean_cont, corrupt_cont, fwd_hooks=fwd_hooks)
+        return float(lp_clean - lp_corrupt)
     lp_clean = backend.answer_logprob(prompt, clean_cont, fwd_hooks=fwd_hooks)
     lp_corrupt = backend.answer_logprob(prompt, corrupt_cont, fwd_hooks=fwd_hooks)
     return float(lp_clean - lp_corrupt)

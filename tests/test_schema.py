@@ -126,20 +126,39 @@ def test_generate_greedy_does_not_truncate_on_leading_newline() -> None:
         def to(self, _device: str) -> _FakeTensor:
             return self
 
+        def float(self) -> _FakeTensor:
+            return _FakeTensor(self.arr.astype(np.float64))
+
         def __getitem__(self, item: object) -> _FakeTensor:
             return _FakeTensor(self.arr[item])
 
-        def item(self) -> int:
-            return int(self.arr.item())
+        def item(self) -> float:
+            return float(self.arr.item())
+
+        def tolist(self) -> object:
+            return self.arr.tolist()
+
+        def unsqueeze(self, dim: int) -> _FakeTensor:
+            return _FakeTensor(np.expand_dims(self.arr, axis=dim))
 
     class _FakeTorch:
+        long = np.int64
+
         @staticmethod
         def no_grad() -> object:
             return nullcontext()
 
         @staticmethod
-        def argmax(t: _FakeTensor) -> _FakeTensor:
-            return _FakeTensor(np.array(int(np.argmax(t.arr))))
+        def argmax(t: _FakeTensor, dim: int | None = None) -> _FakeTensor:
+            if dim is None:
+                return _FakeTensor(np.array(int(np.argmax(t.arr))))
+            return _FakeTensor(np.argmax(t.arr, axis=dim))
+
+        @staticmethod
+        def log_softmax(t: _FakeTensor, dim: int = -1) -> _FakeTensor:
+            shifted = t.arr - np.max(t.arr, axis=dim, keepdims=True)
+            lse = np.log(np.sum(np.exp(shifted), axis=dim, keepdims=True))
+            return _FakeTensor(shifted - lse)
 
         @staticmethod
         def tensor(data: object, dtype: object = None, device: str | None = None) -> _FakeTensor:
@@ -162,14 +181,18 @@ def test_generate_greedy_does_not_truncate_on_leading_newline() -> None:
 
         def __init__(self) -> None:
             self.step = 0
+            self.call_shapes: list[tuple[int, int]] = []
 
         def to_tokens(self, text: str, prepend_bos: bool = True) -> _FakeTensor:
-            return _FakeTensor(np.array([[10, 11]], dtype=np.int64))
+            toks = [10 + (ord(c) % 20) for c in text]
+            return _FakeTensor(np.array([toks], dtype=np.int64))
 
         def run_with_hooks(self, tokens: _FakeTensor, fwd_hooks: list[object]) -> _FakeTensor:
-            logits = np.full((1, tokens.arr.shape[1], 100), -10.0, dtype=np.float32)
+            bsz, seq_len = tokens.arr.shape
+            self.call_shapes.append((bsz, seq_len))
+            logits = np.full((bsz, seq_len, 100), -10.0, dtype=np.float32)
             tok_id = emitted[min(self.step, len(emitted) - 1)]
-            logits[0, -1, tok_id] = 10.0
+            logits[:, -1, tok_id] = 10.0
             self.step += 1
             return _FakeTensor(logits)
 
@@ -182,6 +205,24 @@ def test_generate_greedy_does_not_truncate_on_leading_newline() -> None:
 
     out = backend.generate_greedy("Question: What is 20 + 22?\nAnswer:", max_new_tokens=6)
     assert out == "\n 42\n"
+
+    # Verify exact-length bucketing groups same-length prompts into one unpadded batch
+    backend._model.step = 0
+    backend._model.call_shapes.clear()
+    outs = backend.generate_greedy_batch(["aa", "bbb", "cc"], max_new_tokens=1, batch_size=8)
+    assert len(outs) == 3
+    assert (2, 2) in backend._model.call_shapes
+    assert (1, 3) in backend._model.call_shapes
+
+    # Verify answer_logprob_pair single-token fast path uses 1 forward pass and matches answer_logprob
+    backend._model.step = 0
+    backend._model.call_shapes.clear()
+    lp_a, lp_b = backend.answer_logprob_pair("abc", "A", "B")
+    assert len(backend._model.call_shapes) == 1
+    backend._model.step = 0
+    assert lp_a == pytest.approx(backend.answer_logprob("abc", "A"), abs=1e-6)
+    backend._model.step = 0
+    assert lp_b == pytest.approx(backend.answer_logprob("abc", "B"), abs=1e-6)
 
 
 def test_mock_backend_satisfies_protocol(mock_backend: object) -> None:

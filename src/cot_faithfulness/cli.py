@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -82,19 +83,39 @@ def run_benchmark_pipeline(
     run_id: str | None = None,
     max_traces: int = 40,
     include_mlp_probe: bool = True,
+    verbose: bool = True,
 ) -> tuple[BenchmarkManifest, list[ContrastivePair]]:
     """Execute the full 5-stage GlassChain pipeline on any `ModelBackend`."""
+    t_start = time.monotonic()
+
+    def _log(msg: str) -> None:
+        if verbose:
+            elapsed = time.monotonic() - t_start
+            print(f"[glasschain +{elapsed:6.1f}s] {msg}", file=sys.stderr, flush=True)
+
     # Stage 1: Contrastive pair generation & deterministic behavioral evaluation
+    _log(
+        f"[1/5] Evaluating {n_pairs} {task_name} pairs on {backend.spec.key} ({backend.device})..."
+    )
     task = get_task(task_name)
     raw_pairs = task.generate_pairs(n_pairs=n_pairs, seed=seed)
     evaluated_pairs = task.evaluate_pairs_behaviorally(raw_pairs, backend)
     dataset_summary = summarize_dataset(evaluated_pairs)
+    _log(
+        f"[1/5] Done: clean_acc={dataset_summary.clean_accuracy:.1%}, "
+        f"valid={dataset_summary.n_valid}/{dataset_summary.n_generated}, "
+        f"faithful={dataset_summary.n_faithful}, unfaithful={dataset_summary.n_unfaithful}."
+    )
 
     # Strictly align all downstream arrays on valid, labeled pairs
     valid_pairs = [p for p in evaluated_pairs if p.is_valid and p.label is not None]
     lpds_by_id = compute_pair_logprob_diffs(backend, valid_pairs)
 
     # Stage 2: Two-pass global activation patching (uniform head n_valid)
+    _log(
+        f"[2/5] Running two-pass activation patching (subset={target_subset}, "
+        f"top_k_layers={top_k_layers}, top_k_heads={top_k_heads})..."
+    )
     patching_result = run_two_pass_patching(
         backend=backend,
         pairs=evaluated_pairs,
@@ -106,8 +127,14 @@ def run_benchmark_pipeline(
         seed=seed,
         precomputed_lpds=lpds_by_id,
     )
+    _log(
+        f"[2/5] Done: n_gap_passed={patching_result.n_pairs_passed_gap}/"
+        f"{patching_result.n_pairs_evaluated}, top_layers={patching_result.top_k_layers}, "
+        f"top_heads={patching_result.top_circuit_heads[:5]}."
+    )
 
     # Stage 3: Leak-free grouped CV probing, confound controls & dual-metric alignment
+    _log(f"[3/5] Extracting activations & fitting {n_splits}-fold grouped CV probes...")
     circuit_heads = list(patching_result.top_circuit_heads)
     head_acts, full_stream_X, random_layer_X = extract_probing_activations(
         backend=backend,
@@ -244,8 +271,16 @@ def run_benchmark_pipeline(
         signal_localized=signal_localized,
         dual_metric=dual_metric,
     )
+    _log(
+        f"[3/5] Done: circuit_auc={circuit_linear.auc:.3f} (p={circuit_linear.permutation_p_value:.4f}), "
+        f"full_auc={full_stream_linear.auc:.3f}, localized={signal_localized}."
+    )
 
     # Stage 4: Cumulative head ablation & random-head controls
+    _log(
+        f"[4/5] Running cumulative {ablation_method} ablation "
+        f"(k={list(k_values)}, random_draws={n_random_draws})..."
+    )
     # Select balanced trace pairs FIRST and compute circuit head_means ONCE for reuse
     trace_pairs = select_balanced_trace_pairs(valid_pairs, max_traces=max_traces)
     circuit_head_means = (
@@ -263,6 +298,11 @@ def run_benchmark_pipeline(
         k_values=k_values,
         n_random_draws=n_random_draws,
         seed=seed,
+    )
+    _log(
+        f"[4/5] Done: exact_match={intervention_result.baseline_empty_hook_exact_match}, "
+        f"best_flip={intervention_result.best_flip_rate:.1%}, "
+        f"best_lift={intervention_result.best_lift_over_random:+.1%}."
     )
 
     # Collect per-pair ablated answers on the exact selected balanced trace pairs
@@ -315,6 +355,8 @@ def run_benchmark_pipeline(
         intervention=intervention_result,
         sample_traces=traces,
     )
+    rigor_passed = sum(1 for v in rigor.model_dump().values() if v)
+    _log(f"[5/5] Complete: rigor={rigor_passed}/10, run_id={provenance.run_id}.")
     return manifest, evaluated_pairs
 
 

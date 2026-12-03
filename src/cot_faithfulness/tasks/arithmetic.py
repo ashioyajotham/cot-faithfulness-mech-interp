@@ -81,6 +81,7 @@ class ArithmeticTask(BaseTask):
         "tens_step_error",
         "both_steps_error",
     )
+    default_max_new_tokens: int = 6
 
     def __init__(
         self,
