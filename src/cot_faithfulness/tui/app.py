@@ -18,7 +18,8 @@ from cot_faithfulness._version import __version__
 from cot_faithfulness.schema import BenchmarkManifest
 from cot_faithfulness.tui.screens import (
     CircuitsView,
-    CloudGpuView,
+    ComputeView,
+    CredentialsModal,
     LoadManifestModal,
     ModelRegistryModal,
     PairsView,
@@ -133,7 +134,8 @@ class GlassChainCommandProvider(Provider):
             ("Go to [1] Studio", "Home launchpad & 27+10 circuit schematic", lambda: app.switch_view("studio")),
             ("Go to [2] Pairs Explorer", "Generate & diff contrastive CoT pairs on CPU", lambda: app.switch_view("pairs")),
             ("Go to [3] Circuits Lab", "Unicode patching heatmap, head inspector & rigor", lambda: app.switch_view("circuits")),
-            ("Go to [4] Cloud GPU Launcher", "Guided GCP Vertex AI, Spot VM, Modal & Local runner", lambda: app.switch_view("cloud")),
+            ("Go to [4] Compute", "Configure & launch GCP Vertex/Spot, Modal, Colab, SSH & Local", lambda: app.switch_view("cloud")),
+            ("Manage Credentials & Keychain [k]", "Store HF_TOKEN & Modal keys in OS Keychain + import .env", app.action_open_credentials),
             ("Toggle Theme (Obsidian ↔ Archival)", "Switch between Obsidian Dark and Warm Archival Light", app.action_toggle_theme),
             ("Browse Model Registry & VRAM", "Open verified model specifications table", app.action_open_models),
             ("Load Custom manifest.json", "Load a BenchmarkManifest or BenchmarkIndex JSON file", app.action_load_manifest),
@@ -174,7 +176,9 @@ class GlassChainApp(App[None]):
         Binding("1", "view_studio", "Studio", show=False),
         Binding("2", "view_pairs", "Pairs", show=False),
         Binding("3", "view_circuits", "Circuits", show=False),
-        Binding("4", "view_cloud", "Cloud GPU", show=False),
+        Binding("4", "view_cloud", "Compute", show=False),
+        Binding("k", "open_credentials", "Keys & Vault", show=False),
+        Binding("ctrl+k", "open_credentials_force", "Keys & Vault", show=False),
         Binding("t", "toggle_theme", "Theme", show=False),
         Binding("slash", "open_palette", "Palette", show=False),
         Binding("ctrl+p", "open_palette", "Palette", show=False),
@@ -209,23 +213,44 @@ class GlassChainApp(App[None]):
             yield StudioView(id="view-studio")
             yield PairsView(id="view-pairs")
             yield CircuitsView(id="view-circuits")
-            yield CloudGpuView(id="view-cloud")
+            yield ComputeView(id="view-cloud")
         yield BottomKeybar(id="bottom-keybar")
+
+    def _apply_responsive_layout(self, width: int) -> None:
+        """Toggle `.narrow` layout cleanly across small <-> fullscreen resizes."""
+        if not self._ui_ready:
+            return
+        self.screen.set_class(width < 112, "narrow")
+        self.screen.refresh(layout=True)
+        self.query_one("#top-nav", TopNavBar).refresh()
+        self.query_one("#bottom-keybar", BottomKeybar).refresh()
+        self.query_one("#view-studio", StudioView)._render_hero()
+        self.query_one("#view-studio", StudioView).refresh(layout=True)
+        self.query_one("#view-pairs", PairsView).refresh(layout=True)
+        self.query_one("#view-circuits", CircuitsView).refresh(layout=True)
+        self.query_one("#view-cloud", ComputeView).refresh(layout=True)
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._apply_responsive_layout(event.size.width)
 
     def on_mount(self) -> None:
         self._ui_ready = True
         nav = self.query_one("#top-nav", TopNavBar)
         nav.theme_dark = self.theme != "glasschain-light"
 
-        # Auto-discover manifests (explicit -> runs/*/manifest.json -> web/public/data/benchmark_index.json)
+        # Auto-discover manifests (explicit -> runs/**/manifest.json -> web/public/data/benchmark_index.json)
         self._discovered_runs = discover_manifests(
             explicit_path=self._initial_manifest_path,
             base_dir=self._base_dir,
         )
         circuits = self.query_one("#view-circuits", CircuitsView)
         circuits.set_runs(self._discovered_runs)
+        validated_n = sum(
+            1 for _, m in self._discovered_runs if m.provenance.status == "validated_v2"
+        )
         studio = self.query_one("#view-studio", StudioView)
-        studio.set_run_count(len(self._discovered_runs))
+        studio.set_run_count(len(self._discovered_runs), validated_count=validated_n)
+        self._apply_responsive_layout(self.size.width)
 
         # If launched with explicit --manifest, jump directly into Circuits Lab!
         if self._initial_manifest_path is not None and self._discovered_runs:
@@ -244,7 +269,7 @@ class GlassChainApp(App[None]):
         self.query_one("#view-studio", StudioView).refresh_theme()
         self.query_one("#view-pairs", PairsView).refresh_theme()
         self.query_one("#view-circuits", CircuitsView).refresh_theme()
-        self.query_one("#view-cloud", CloudGpuView).refresh_theme()
+        self.query_one("#view-cloud", ComputeView).refresh_theme()
 
     def _is_typing_input(self) -> bool:
         return isinstance(self.focused, Input)
@@ -257,9 +282,9 @@ class GlassChainApp(App[None]):
         self.query_one("#top-nav", TopNavBar).active_view = view_id
         self.query_one("#bottom-keybar", BottomKeybar).active_view = view_id
 
-        # Sensible keyboard focus per view
+        # Sensible keyboard focus per view (scroll_visible=False avoids yanking narrow views off top)
         if view_id == "studio":
-            self.query_one("#quick-actions", QuickActionsList).focus()
+            self.query_one("#quick-actions", QuickActionsList).focus(scroll_visible=False)
         elif view_id == "circuits":
             circuits = self.query_one("#view-circuits", CircuitsView)
             heatmap = self.query_one("#patching-heatmap", PatchingHeatmapWidget)
@@ -303,6 +328,24 @@ class GlassChainApp(App[None]):
     def action_open_models(self) -> None:
         self.push_screen(ModelRegistryModal())
 
+    def action_open_credentials_force(self) -> None:
+        if self._is_typing_input():
+            return
+
+        def _on_vault_closed(_changed: bool | None) -> None:
+            self.query_one("#view-studio", StudioView)._render_hero()
+            self.query_one("#view-cloud", ComputeView)._render_plan_cards()
+
+        self.push_screen(CredentialsModal(), _on_vault_closed)
+
+    def action_open_credentials(self) -> None:
+        if self._is_typing_input():
+            return
+        # Allow `k` to keep vim-up behavior when navigating Launchpad or Heatmap
+        if isinstance(self.focused, (QuickActionsList, PatchingHeatmapWidget)) and self.active_view != "cloud":
+            return
+        self.action_open_credentials_force()
+
     def action_load_manifest(self) -> None:
         if self._is_typing_input():
             return
@@ -313,7 +356,12 @@ class GlassChainApp(App[None]):
             source, manifests = result
             circuits = self.query_one("#view-circuits", CircuitsView)
             circuits.add_runs(source, manifests)
-            self.query_one("#view-studio", StudioView).set_run_count(len(circuits.runs))
+            validated_n = sum(
+                1 for _, m in circuits.runs if m.provenance.status == "validated_v2"
+            )
+            self.query_one("#view-studio", StudioView).set_run_count(
+                len(circuits.runs), validated_count=validated_n
+            )
             self.switch_view("circuits")
 
         self.push_screen(LoadManifestModal(), _on_loaded)
@@ -366,7 +414,10 @@ class GlassChainApp(App[None]):
                 event.stop()
         elif self.active_view == "cloud":
             if key == "d":
-                self.query_one("#view-cloud", CloudGpuView).run_dry_preview()
+                self.query_one("#view-cloud", ComputeView).run_dry_preview()
+                event.stop()
+            elif key == "s":
+                self.query_one("#view-cloud", ComputeView).save_defaults()
                 event.stop()
 
     # ── Event Handlers ───────────────────────────────────────────────────────
@@ -388,6 +439,14 @@ class GlassChainApp(App[None]):
         aid = event.action_id
         if aid in ("pairs", "circuits", "cloud"):
             self.switch_view(aid)
+        elif aid == "credentials":
+            self.push_screen(
+                CredentialsModal(),
+                lambda _c: (
+                    self.query_one("#view-studio", StudioView)._render_hero(),
+                    self.query_one("#view-cloud", ComputeView)._render_plan_cards(),
+                ),
+            )
         elif aid == "models":
             self.action_open_models()
         elif aid == "load_manifest":

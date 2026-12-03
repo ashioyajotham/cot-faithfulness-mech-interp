@@ -233,35 +233,39 @@ SelectOverlay > .option-list--option-highlighted {
     width: 1.25fr;
     height: 1fr;
     margin-right: 2;
+    background: $gc-surface;
+    border-left: thick $gc-border;
+}
+
+#studio-left:focus-within {
+    border-left: thick $gc-emerald;
 }
 
 #studio-right {
     width: 1fr;
     height: 1fr;
+    background: $gc-canvas;
+    border-left: thick $gc-border;
+}
+
+#studio-right:focus-within {
+    border-left: thick $gc-emerald;
 }
 
 CircuitToggleCard {
     background: $gc-surface;
     border: none;
-    border-left: thick $gc-border;
     padding: 1 2;
-    height: 1fr;
-}
-
-CircuitToggleCard:focus {
-    border-left: thick $gc-emerald;
+    height: auto;
+    width: 1fr;
 }
 
 QuickActionsList {
     background: $gc-canvas;
     border: none;
-    border-left: thick $gc-border;
     padding: 1 2;
-    height: 1fr;
-}
-
-QuickActionsList:focus {
-    border-left: thick $gc-emerald;
+    height: auto;
+    width: 1fr;
 }
 
 /* ── [2] Pairs View ───────────────────────────────────────────────────────── */
@@ -546,19 +550,80 @@ RigorStripWidget {
 
 #cloud-log {
     height: 1fr;
-    min-height: 4;
+    min-height: 6;
     background: $gc-elevated;
     color: $gc-ink;
     padding: 0 1;
     overflow-x: hidden;
 }
 
-/* ── Modals (Model Registry & Load Manifest) ──────────────────────────────── */
+#cloud-config-row {
+    height: auto;
+    width: 1fr;
+    margin-top: 0;
+}
+
+#cloud-config-row > Vertical {
+    width: 1fr;
+    height: auto;
+    margin-right: 1;
+}
+
+#cloud-form-actions {
+    height: 3;
+    margin-top: 1;
+}
+
+#cloud-form-actions Button {
+    margin-right: 1;
+}
+
+/* ── Responsive Narrow Breakpoint (< 112 cols -> clean vertical stack) ────── */
+
+Screen.narrow .view-shell {
+    padding: 1 1;
+}
+
+Screen.narrow #studio-columns,
+Screen.narrow #circuits-body,
+Screen.narrow #cloud-columns {
+    layout: vertical;
+    overflow-y: auto;
+}
+
+Screen.narrow #studio-left,
+Screen.narrow #studio-right,
+Screen.narrow #circuits-left,
+Screen.narrow #circuits-right,
+Screen.narrow #cloud-form-pane,
+Screen.narrow #cloud-output-pane {
+    width: 1fr;
+    height: auto;
+    margin-right: 0;
+    margin-bottom: 1;
+}
+
+Screen.narrow #cloud-log-card {
+    height: 12;
+}
+
+/* ── Modals (Model Registry, Load Manifest, Credentials Vault) ────────────── */
 
 ModelRegistryModal,
-LoadManifestModal {
+LoadManifestModal,
+CredentialsModal {
     align: center middle;
     background: rgba(10, 13, 11, 0.78);
+}
+
+#vault-status-table {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#vault-feedback {
+    height: auto;
+    margin-top: 1;
 }
 
 #modal-box {

@@ -1,9 +1,10 @@
-"""The 4 GlassChain TUI views, modals, manifest loader, and Cloud GPU planner."""
+"""The 4 GlassChain TUI views, modals, manifest loader, and Compute planner."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,19 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, RichLog, Select, Static
 
 from cot_faithfulness._version import __version__
-from cot_faithfulness.banner import _WORDMARK_LINES
+from cot_faithfulness.banner import _WORDMARK_LINES, TAGLINE
+from cot_faithfulness.credentials import (
+    KNOWN_SECRETS,
+    ComputeConfig,
+    active_vault_backend,
+    delete_secret,
+    import_secrets_from_dotenv,
+    list_secret_statuses,
+    load_compute_config,
+    resolve_secret,
+    save_compute_config,
+    set_secret,
+)
 from cot_faithfulness.export.manifest_builder import load_manifest
 from cot_faithfulness.models import MODEL_REGISTRY, list_model_specs
 from cot_faithfulness.schema import (
@@ -68,7 +81,7 @@ def discover_manifests(
 
     runs_dir = root / "runs"
     if runs_dir.is_dir():
-        for mpath in sorted(runs_dir.glob("*/manifest.json")):
+        for mpath in sorted(runs_dir.rglob("manifest.json")):
             candidates.append((str(mpath.relative_to(root)), mpath))
 
     web_index = root / "web" / "public" / "data" / "benchmark_index.json"
@@ -87,6 +100,15 @@ def discover_manifests(
             if rid not in seen_ids:
                 seen_ids.add(rid)
                 discovered.append((label, manifest))
+    # Sort so validated_v2 10/10 large-N runs surface first in Circuits Lab
+    discovered.sort(
+        key=lambda item: (
+            item[1].provenance.status == "validated_v2",
+            sum(1 for v in item[1].rigor.model_dump().values() if v),
+            item[1].dataset.n_generated,
+        ),
+        reverse=True,
+    )
     return discovered
 
 
@@ -117,7 +139,8 @@ _BACKEND_LABELS: dict[str, str] = {
     "gcp_spot": "Google Cloud GCE Spot VM",
     "modal": "Modal Serverless GPU",
     "colab": "Google Colab (T4 / A100)",
-    "local": "Local GPU / CPU",
+    "ssh": "Remote SSH / Slurm Cluster",
+    "local": "Local Device (GPU / MPS / CPU)",
 }
 
 # Approximate hourly USD rates for estimation clarity
@@ -134,6 +157,9 @@ _GPU_HOURLY_USD: dict[tuple[str, str], float] = {
     ("colab", "l4-spot"): 0.0,
     ("colab", "l4"): 0.0,
     ("colab", "a100-40gb"): 0.0,
+    ("ssh", "l4-spot"): 0.0,
+    ("ssh", "l4"): 0.0,
+    ("ssh", "a100-40gb"): 0.0,
     ("local", "l4-spot"): 0.0,
     ("local", "l4"): 0.0,
     ("local", "a100-40gb"): 0.0,
@@ -153,6 +179,12 @@ def build_launch_plan(
     n_pairs: int,
     gpu_tier: str = "auto",
     gcs_bucket: str = "",
+    *,
+    gcp_project: str = "",
+    gcp_region: str = "us-central1",
+    device: str = "auto",
+    ssh_host: str = "",
+    ssh_remote_dir: str = "~/glasschain",
 ) -> LaunchPlan:
     """Build exact runnable CLI command plus realistic runtime & cost estimates."""
     is_all_core = model == "all-core"
@@ -171,8 +203,8 @@ def build_launch_plan(
     else:
         resolved_key = gpu_tier
 
-    # Estimate runtime in minutes (conservative, realistic benchmark timings)
-    base_per_200 = 18.0 if is_large else 7.0
+    # Estimate runtime in minutes (reflects v2.2.3 batched decoding + Gram probing)
+    base_per_200 = 14.0 if is_large else 6.0
     if model == "gpt2-small":
         base_per_200 = 2.0
     scaled_min = max(2, int(round(base_per_200 * (n_pairs / 200.0) * task_mult * model_mult)))
@@ -180,7 +212,11 @@ def build_launch_plan(
         scaled_min = max(2, int(round(3.0 * task_mult * (1.5 if is_all_core else 1.0))))
 
     hourly = _GPU_HOURLY_USD.get((backend, resolved_key), 0.85)
-    est_usd = round((scaled_min / 60.0) * hourly, 2) if backend not in ("local", "colab") else 0.0
+    est_usd = (
+        round((scaled_min / 60.0) * hourly, 2)
+        if backend not in ("local", "colab", "ssh")
+        else 0.0
+    )
 
     # Auth & VRAM notes
     if is_all_core:
@@ -196,10 +232,16 @@ def build_launch_plan(
         )
 
     bucket_clean = gcs_bucket.strip()
+    project_clean = gcp_project.strip()
+    region_clean = gcp_region.strip() or "us-central1"
     argv: list[str]
     if backend in ("gcp_vertex", "gcp_spot"):
         mode_flag = "vertex" if backend == "gcp_vertex" else "gce"
         argv = ["python", "runners/gcloud_runner.py", "--mode", mode_flag]
+        if project_clean:
+            argv.extend(["--project", project_clean])
+        if region_clean and region_clean != "us-central1":
+            argv.extend(["--region", region_clean])
         if is_all_core:
             argv.append("--all-core")
         else:
@@ -244,6 +286,18 @@ def build_launch_plan(
             str(n_pairs),
             "--download",
         ]
+    elif backend == "ssh":
+        ssh_model = "qwen25-1.5b-instruct" if is_all_core else model
+        ssh_task = "arithmetic" if task == "both" else task
+        host = ssh_host.strip() or "user@gpu-host"
+        rdir = ssh_remote_dir.strip() or "~/glasschain"
+        out_dir = f"runs/{ssh_model}/{ssh_task}_n{n_pairs}_s42"
+        remote_cmd = (
+            f"cd {shlex.quote(rdir)} && "
+            f"glasschain run --model {shlex.quote(ssh_model)} --task {shlex.quote(ssh_task)} "
+            f"--n-pairs {n_pairs} --device {shlex.quote(device)} --out {shlex.quote(out_dir)}"
+        )
+        argv = ["ssh", host, remote_cmd]
     else:
         local_model = "gemma2-2b-it" if is_all_core else model
         local_task = "arithmetic" if task == "both" else task
@@ -260,10 +314,14 @@ def build_launch_plan(
             "--out",
             out_dir,
         ]
+        if device and device != "auto":
+            argv.extend(["--device", device])
 
     cmd_str = " ".join(shlex.quote(tok) for tok in argv)
     if backend == "local":
-        gpu_resolved = "Local Device (auto)"
+        gpu_resolved = f"Local Device ({device})"
+    elif backend == "ssh":
+        gpu_resolved = f"SSH Remote ({ssh_host.strip() or 'user@gpu-host'} · {device})"
     elif backend == "colab":
         gpu_resolved = "Colab Pro A100 (40 GB)" if is_large else "Colab T4 / L4 (16–24 GB)"
     else:
@@ -290,25 +348,31 @@ def build_launch_plan(
 
 
 class StudioView(Container):
-    """Home launchpad with bold block ASCII wordmark, interactive 27+10 circuit toggle, and launchpad."""
+    """Home launchpad with bold block ASCII wordmark, tagline, interactive 27+10 circuit toggle, and launchpad."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(classes="view-shell", **kwargs)
         self._loaded_run_count = 0
+        self._validated_run_count = 0
 
     def compose(self) -> ComposeResult:
         yield Static(id="studio-hero")
         with Horizontal(id="studio-columns"):
-            with Vertical(id="studio-left"):
+            with VerticalScroll(id="studio-left"):
                 yield CircuitToggleCard(id="circuit-toggle-card")
-            with Vertical(id="studio-right"):
+            with VerticalScroll(id="studio-right"):
                 yield QuickActionsList(id="quick-actions")
 
     def on_mount(self) -> None:
         self.refresh_theme()
 
-    def set_run_count(self, count: int) -> None:
+    def on_resize(self, _event: events.Resize) -> None:
+        if self.is_mounted:
+            self._render_hero()
+
+    def set_run_count(self, count: int, validated_count: int = 0) -> None:
         self._loaded_run_count = count
+        self._validated_run_count = validated_count
         if self.is_mounted:
             self._render_hero()
 
@@ -328,20 +392,56 @@ class StudioView(Container):
             else ("#0F766E", "#0F766E", "#0D6A62", "#0D6A62", "#115E59", "#115E59")
         )
         n_models = len(list_model_specs())
-        hero = Text(no_wrap=True, overflow="crop")
-        for idx, line in enumerate(_WORDMARK_LINES):
-            hero.append(line + "\n", style=f"bold {grad[idx]}")
-        hero.append("\n")
-        hero.append("  [STEP 1] ──▶ [STEP 2] ──▶ [ANSWER]", style=f"bold {p.emerald}")
-        hero.append("   vs.   ", style=p.faint)
-        hero.append("╰── hidden shortcut? ──╯", style=f"bold {p.amber}")
-        hero.append("     ·  ", style=p.faint)
-        hero.append(f"{self._loaded_run_count} runs", style=p.ink)
-        hero.append("  ·  ", style=p.faint)
-        hero.append(f"{n_models} models", style=p.muted)
-        hero.append(f"  ·  v{__version__}\n", style=p.faint)
-        hero.append("┄" * 116, style=p.border)
-        self.query_one("#studio-hero", Static).update(hero)
+        app_w = getattr(self.app, "size", None).width if getattr(self.app, "size", None) else 120
+        app_h = getattr(self.app, "size", None).height if getattr(self.app, "size", None) else 40
+        avail_w = self.content_size.width if self.content_size.width > 0 else max(40, app_w - 6)
+        avail_h = self.size.height if self.size.height > 0 else app_h
+        # Use compact 1-line header on narrow OR short terminals (< 78 cols or < 30 rows)
+        # so the interactive schematic & launchpad always have generous breathing room.
+        use_full_ascii = avail_w >= 78 and avail_h >= 30
+        vault_short = "Keychain" if "Keychain" in active_vault_backend() else "Vault"
+        hf_status = resolve_secret("HF_TOKEN")
+
+        hero = Text(no_wrap=True, overflow="ellipsis")
+        if use_full_ascii:
+            for idx, line in enumerate(_WORDMARK_LINES):
+                hero.append(line + "\n", style=f"bold {grad[idx]}")
+            hero.append("\n")
+            hero.append("  ", style=p.faint)
+            hero.append(TAGLINE, style=f"italic {p.ink}")
+            hero.append("\n")
+        else:
+            hero.append("◈ ", style=f"bold {p.emerald}")
+            hero.append("GLASSCHAIN", style=f"bold {p.ink}")
+            hero.append(f"  ·  {TAGLINE}\n", style=f"italic {p.muted}")
+
+        # Single-line live schematic pulse + workspace telemetry strip (never wraps!)
+        status_line = Text(no_wrap=True, overflow="ellipsis")
+        if avail_w >= 96:
+            status_line.append("  [STEP 1] ──▶ [STEP 2] ──▶ [ANSWER]", style=f"bold {p.emerald}")
+            status_line.append("   vs.   ", style=p.faint)
+            status_line.append("╰── hidden shortcut? ──╯", style=f"bold {p.amber}")
+            status_line.append("   ·  ", style=p.faint)
+        else:
+            status_line.append("  ", style=p.faint)
+        if self._validated_run_count > 0:
+            status_line.append(f"{self._validated_run_count} validated", style=f"bold {p.emerald}")
+            status_line.append(f"/{self._loaded_run_count} runs", style=p.muted)
+        else:
+            status_line.append(f"{self._loaded_run_count} runs", style=p.ink)
+        status_line.append("  ·  ", style=p.faint)
+        status_line.append(f"{n_models} models", style=p.muted)
+        status_line.append("  ·  ", style=p.faint)
+        if hf_status.is_set:
+            status_line.append(f"{vault_short}: HF ready", style=p.emerald)
+        else:
+            status_line.append(f"{vault_short}: ^k", style=p.faint)
+        status_line.append(f"  ·  v{__version__}\n", style=p.faint)
+        hero.append_text(status_line)
+        hero.append("┄" * max(28, avail_w), style=p.border)
+        hero_w = self.query_one("#studio-hero", Static)
+        hero_w.update(hero)
+        hero_w.refresh(layout=True)
 
 
 # ── [2] Pairs Explorer View ──────────────────────────────────────────────────
@@ -925,7 +1025,7 @@ class CircuitsView(Container):
             self.step_trace(1)
 
 
-# ── [4] Cloud GPU Launcher View ──────────────────────────────────────────────
+# ── [4] Compute Launcher & Config View ───────────────────────────────────────
 
 
 _BACKEND_PILLS: tuple[tuple[str, str], ...] = (
@@ -933,6 +1033,7 @@ _BACKEND_PILLS: tuple[tuple[str, str], ...] = (
     ("gcp_spot", "Spot"),
     ("modal", "Modal"),
     ("colab", "Colab"),
+    ("ssh", "SSH"),
     ("local", "Local"),
 )
 
@@ -966,13 +1067,26 @@ _GPU_OPTIONS: list[tuple[str, str]] = [
     ("A100 40GB  (7B / fast)", "a100-40gb"),
 ]
 
+_DEVICE_OPTIONS: list[tuple[str, str]] = [
+    ("auto  (CUDA / MPS / CPU)", "auto"),
+    ("cuda  (NVIDIA GPU)", "cuda"),
+    ("mps  (Apple Silicon)", "mps"),
+    ("cpu  (CPU fallback)", "cpu"),
+]
 
-class CloudGpuView(Container):
-    """Guided GCP Vertex AI, GCE Spot VM, Modal, Google Colab, and Local GPU Launcher."""
+
+class ComputeView(Container):
+    """Unified Compute Launcher: GCP Vertex/Spot, Modal, Colab, SSH Cluster, Local & Keychain."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(classes="view-shell", **kwargs)
-        self.selected_backend: str = "gcp_vertex"
+        self._saved_cfg = load_compute_config()
+        valid_backends = {k for k, _ in _BACKEND_PILLS}
+        self.selected_backend: str = (
+            self._saved_cfg.default_backend
+            if self._saved_cfg.default_backend in valid_backends
+            else "gcp_vertex"
+        )
         self.selected_task: str = "arithmetic"
         self.selected_pairs: int = 200
         self.current_plan: LaunchPlan = build_launch_plan(
@@ -980,11 +1094,16 @@ class CloudGpuView(Container):
             model="gemma2-2b-it",
             task=self.selected_task,
             n_pairs=self.selected_pairs,
-            gpu_tier="auto",
-            gcs_bucket="",
+            gpu_tier=self._saved_cfg.default_gpu or "auto",
+            gcs_bucket=self._saved_cfg.gcs_bucket,
+            gcp_project=self._saved_cfg.gcp_project,
+            gcp_region=self._saved_cfg.gcp_region,
+            ssh_host=self._saved_cfg.ssh_host,
+            ssh_remote_dir=self._saved_cfg.ssh_remote_dir,
         )
 
     def compose(self) -> ComposeResult:
+        cfg = self._saved_cfg
         with Horizontal(id="cloud-columns"):
             with VerticalScroll(id="cloud-form-pane"):
                 yield Static("// COMPUTE TARGET", classes="section-label")
@@ -1007,12 +1126,49 @@ class CloudGpuView(Container):
 
                 yield Static("Model", classes="field-label")
                 yield Select(_MODEL_OPTIONS, value="gemma2-2b-it", allow_blank=False, id="sel-model")
-                yield Static("GPU Tier (GCP / Modal)", classes="field-label")
-                yield Select(_GPU_OPTIONS, value="auto", allow_blank=False, id="sel-gpu")
-                yield Static("GCS Bucket (GCP runs)", classes="field-label")
-                yield Input(placeholder="gs://my-glasschain-artifacts", id="inp-gcs-bucket")
+                yield Static("GPU Tier (Cloud) / Device (Local · SSH)", classes="field-label")
+                yield Select(
+                    _GPU_OPTIONS,
+                    value=cfg.default_gpu if cfg.default_gpu in {v for _, v in _GPU_OPTIONS} else "auto",
+                    allow_blank=False,
+                    id="sel-gpu",
+                )
+                yield Select(_DEVICE_OPTIONS, value="auto", allow_blank=False, id="sel-device")
 
-            with Vertical(id="cloud-output-pane"):
+                yield Static("GCP Project & Region", classes="field-label")
+                with Horizontal(id="cloud-config-row"):
+                    with Vertical():
+                        yield Input(
+                            value=cfg.gcp_project,
+                            placeholder="my-gcp-project-id",
+                            id="inp-gcp-project",
+                        )
+                    with Vertical():
+                        yield Input(
+                            value=cfg.gcp_region or "us-central1",
+                            placeholder="us-central1",
+                            id="inp-gcp-region",
+                        )
+
+                yield Static("GCS Bucket (GCP runs)", classes="field-label")
+                yield Input(
+                    value=cfg.gcs_bucket,
+                    placeholder="gs://my-glasschain-artifacts",
+                    id="inp-gcs-bucket",
+                )
+
+                yield Static("SSH Host (for SSH / Cluster target)", classes="field-label")
+                yield Input(
+                    value=cfg.ssh_host,
+                    placeholder="user@gpu-cluster.example.edu",
+                    id="inp-ssh-host",
+                )
+
+                with Horizontal(id="cloud-form-actions"):
+                    yield Button("Save Defaults [s]", id="btn-save-defaults")
+                    yield Button("Keys & Vault [k]", id="btn-open-vault", classes="btn-primary")
+
+            with VerticalScroll(id="cloud-output-pane"):
                 yield Static(id="cloud-estimate-card")
                 yield Static(id="cloud-command-card")
                 with Horizontal(id="cloud-action-row"):
@@ -1024,20 +1180,30 @@ class CloudGpuView(Container):
                     yield RichLog(id="cloud-log", highlight=False, markup=True, wrap=True)
 
     def on_mount(self) -> None:
+        self._sync_backend_controls()
         self._update_plan()
         log = self.query_one("#cloud-log", RichLog)
         p = _widget_palette(self)
-        log.write(f"[{p.muted}]Ready · press [d] for dry-run preview or run live.[/]")
+        log.write(
+            f"[{p.muted}]Ready · Vault: {active_vault_backend()} · "
+            f"press \\[d] dry-run, \\[k] keys, \\[s] save defaults.[/]"
+        )
 
     def refresh_theme(self) -> None:
         if self.is_mounted:
             self._render_plan_cards()
+
+    def _sync_backend_controls(self) -> None:
+        is_local_or_ssh = self.selected_backend in ("local", "ssh")
+        self.query_one("#sel-gpu", Select).display = not is_local_or_ssh
+        self.query_one("#sel-device", Select).display = is_local_or_ssh
 
     def set_backend(self, backend: str) -> None:
         self.selected_backend = backend
         for bkey, _ in _BACKEND_PILLS:
             btn = self.query_one(f"#pill-backend-{bkey}", Button)
             btn.set_class(bkey == backend, "active")
+        self._sync_backend_controls()
         self._update_plan()
 
     def set_task(self, task: str) -> None:
@@ -1057,7 +1223,11 @@ class CloudGpuView(Container):
     def _read_plan_from_controls(self) -> LaunchPlan:
         model = str(self.query_one("#sel-model", Select).value)
         gpu_tier = str(self.query_one("#sel-gpu", Select).value)
+        device = str(self.query_one("#sel-device", Select).value)
         gcs_bucket = self.query_one("#inp-gcs-bucket", Input).value
+        gcp_project = self.query_one("#inp-gcp-project", Input).value
+        gcp_region = self.query_one("#inp-gcp-region", Input).value
+        ssh_host = self.query_one("#inp-ssh-host", Input).value
         return build_launch_plan(
             backend=self.selected_backend,
             model=model,
@@ -1065,6 +1235,26 @@ class CloudGpuView(Container):
             n_pairs=self.selected_pairs,
             gpu_tier=gpu_tier,
             gcs_bucket=gcs_bucket,
+            gcp_project=gcp_project,
+            gcp_region=gcp_region,
+            device=device,
+            ssh_host=ssh_host,
+        )
+
+    def save_defaults(self) -> None:
+        cfg = ComputeConfig(
+            gcp_project=self.query_one("#inp-gcp-project", Input).value.strip(),
+            gcs_bucket=self.query_one("#inp-gcs-bucket", Input).value.strip(),
+            gcp_region=self.query_one("#inp-gcp-region", Input).value.strip() or "us-central1",
+            default_backend=self.selected_backend,
+            default_gpu=str(self.query_one("#sel-gpu", Select).value),
+            ssh_host=self.query_one("#inp-ssh-host", Input).value.strip(),
+        )
+        saved_path = save_compute_config(cfg)
+        self._saved_cfg = cfg
+        p = _widget_palette(self)
+        self.query_one("#cloud-log", RichLog).write(
+            f"[{p.emerald}]✓ Saved Compute defaults to {saved_path}[/]"
         )
 
     def _update_plan(self) -> None:
@@ -1074,12 +1264,14 @@ class CloudGpuView(Container):
     def _render_plan_cards(self) -> None:
         p = _widget_palette(self)
         plan = self.current_plan
+        hf_res = resolve_secret("HF_TOKEN")
+        vault_name = active_vault_backend()
 
         est = Text()
-        est.append("// ESTIMATE\n\n", style=f"bold {p.muted}")
+        est.append("// COMPUTE ESTIMATE & VAULT\n\n", style=f"bold {p.muted}")
         est.append("Backend    ", style=p.muted)
         est.append(f"{plan.backend_label}\n", style=f"bold {p.ink}")
-        est.append("GPU Tier   ", style=p.muted)
+        est.append("Target     ", style=p.muted)
         est.append(f"{plan.gpu_resolved}\n", style=f"bold {p.emerald}")
         est.append("Est. Time  ", style=p.muted)
         est.append(f"~{plan.est_minutes} min", style=f"bold {p.ink}")
@@ -1088,18 +1280,24 @@ class CloudGpuView(Container):
             cost_str = "$0.00 (local)"
         elif plan.backend == "colab":
             cost_str = "$0.00 (Colab Free / Pro)"
+        elif plan.backend == "ssh":
+            cost_str = "$0.00 (your cluster)"
         else:
             cost_str = f"~${plan.est_usd:.2f} USD"
         cost_col = p.emerald if plan.est_usd <= 0.50 else p.amber
         est.append(f"{cost_str}\n", style=f"bold {cost_col}")
         est.append("Memory     ", style=p.muted)
         est.append(f"{plan.vram_note}\n", style=p.muted)
-        if plan.requires_hf_auth:
-            est.append("Auth       ", style=p.muted)
-            est.append("HF_TOKEN required (Gemma 2 / Llama 3.2)", style=p.amber)
+        est.append("Key Vault  ", style=p.muted)
+        est.append(f"{vault_name}\n", style=p.ink)
+        est.append("HF_TOKEN   ", style=p.muted)
+        if hf_res.is_set:
+            est.append(f"{hf_res.masked}", style=f"bold {p.emerald}")
+            est.append(f"  ({hf_res.source})", style=p.muted)
+        elif plan.requires_hf_auth:
+            est.append("missing — press [k] to store in Keychain", style=f"bold {p.amber}")
         else:
-            est.append("Auth       ", style=p.muted)
-            est.append("Open weights (no HF token required)", style=p.emerald)
+            est.append("unset  (optional for open weights)", style=p.faint)
         self.query_one("#cloud-estimate-card", Static).update(est)
 
         cmd = Text()
@@ -1118,15 +1316,20 @@ class CloudGpuView(Container):
         self._update_plan()
         p = _widget_palette(self)
         plan = self.current_plan
+        hf_res = resolve_secret("HF_TOKEN")
         log = self.query_one("#cloud-log", RichLog)
         log.write(f"[{p.emerald}]━━ Dry-Run Preview ({plan.backend_label}) ━━[/]")
         log.write(f"[{p.ink}]$ {plan.command_str}[/]")
         log.write(
-            f"[{p.muted}]GPU: {plan.gpu_resolved} · Est. ~{plan.est_minutes} min · "
+            f"[{p.muted}]Target: {plan.gpu_resolved} · Est. ~{plan.est_minutes} min · "
             f"Est. ~${plan.est_usd:.2f} USD[/]"
         )
-        if plan.requires_hf_auth:
-            log.write(f"[{p.amber}]Note: Ensure HF_TOKEN is set in your environment or Secret Manager.[/]")
+        if plan.requires_hf_auth and not hf_res.is_set:
+            log.write(
+                f"[{p.amber}]Note: Gated model selected. Press \\[k] or run `glasschain auth set HF_TOKEN`.[/]"
+            )
+        elif hf_res.is_set:
+            log.write(f"[{p.emerald}]✓ HF_TOKEN resolved securely from {hf_res.source} ({hf_res.masked}).[/]")
 
     @work(exclusive=True)
     async def run_live_command(self) -> None:
@@ -1137,11 +1340,19 @@ class CloudGpuView(Container):
         log.write(f"[{p.amber}]━━ Launching Live Command ━━[/]")
         log.write(f"[{p.ink}]$ {plan.command_str}[/]")
 
+        # Inject resolved Keychain secrets into child env cleanly (never logged!)
+        child_env = dict(os.environ)
+        for sec_name, _ in KNOWN_SECRETS:
+            res = resolve_secret(sec_name)
+            if res.value and sec_name not in child_env:
+                child_env[sec_name] = res.value
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 *plan.argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                env=child_env,
             )
         except FileNotFoundError as exc:
             log.write(f"[{p.rose}]Executable not found: {exc}[/]")
@@ -1168,8 +1379,8 @@ class CloudGpuView(Container):
     def _on_select_changed(self, _event: Select.Changed) -> None:
         self._update_plan()
 
-    @on(Input.Changed, "#inp-gcs-bucket")
-    def _on_bucket_changed(self, _event: Input.Changed) -> None:
+    @on(Input.Changed)
+    def _on_input_changed(self, _event: Input.Changed) -> None:
         self._update_plan()
 
     @on(Button.Pressed, "#btn-cloud-dryrun")
@@ -1184,6 +1395,14 @@ class CloudGpuView(Container):
     def _on_clear(self) -> None:
         self.query_one("#cloud-log", RichLog).clear()
 
+    @on(Button.Pressed, "#btn-save-defaults")
+    def _on_save_defaults(self) -> None:
+        self.save_defaults()
+
+    @on(Button.Pressed, "#btn-open-vault")
+    def _on_open_vault(self) -> None:
+        self.app.action_open_credentials()  # type: ignore[attr-defined]
+
     @on(Button.Pressed)
     def _on_pill_pressed(self, event: Button.Pressed) -> None:
         bname = event.button.name or ""
@@ -1193,6 +1412,10 @@ class CloudGpuView(Container):
             self.set_task(bname.split(":", 1)[1])
         elif bname.startswith("pairs:"):
             self.set_pairs(int(bname.split(":", 1)[1]))
+
+
+# Backward-compatible alias
+CloudGpuView = ComputeView
 
 
 # ── Modals: Model Registry & Custom Manifest Loader ──────────────────────────
@@ -1317,4 +1540,118 @@ class LoadManifestModal(ModalScreen[tuple[str, list[BenchmarkManifest]] | None])
     def on_key(self, event: events.Key) -> None:
         if event.key == "escape":
             self.dismiss(None)
+            event.stop()
+
+
+class CredentialsModal(ModalScreen[bool]):
+    """Secure OS Keychain (`keyring`) credential vault modal."""
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._changed = False
+
+    def compose(self) -> ComposeResult:
+        secret_options = [(f"{name}  —  {desc}", name) for name, desc in KNOWN_SECRETS]
+        with Vertical(id="modal-box"):
+            yield Static(id="vault-header", classes="modal-header")
+            yield Static(id="vault-status-table")
+            yield Static("Select Secret to Update", classes="field-label")
+            yield Select(secret_options, value="HF_TOKEN", allow_blank=False, id="sel-vault-key")
+            yield Static("Secret Value (masked · stored in OS Keychain)", classes="field-label")
+            yield Input(
+                placeholder="Paste token (hidden) and click Save to Keychain",
+                password=True,
+                id="inp-vault-secret",
+            )
+            yield Static("", id="vault-feedback")
+            with Horizontal(classes="modal-actions"):
+                yield Button("Import .env", id="btn-vault-import")
+                yield Button("Delete Key", id="btn-vault-delete")
+                yield Button("Save to Keychain", id="btn-vault-save", classes="btn-primary")
+                yield Button("Done [Esc]", id="btn-vault-close")
+
+    def on_mount(self) -> None:
+        self._refresh_table()
+        self.query_one("#inp-vault-secret", Input).focus()
+
+    def _refresh_table(self) -> None:
+        p = _widget_palette(self)
+        hdr = Text()
+        hdr.append("◈ CREDENTIALS & KEYCHAIN VAULT  ·  ", style=f"bold {p.emerald}")
+        hdr.append(active_vault_backend(), style=p.muted)
+        self.query_one("#vault-header", Static).update(hdr)
+
+        table = Table(
+            expand=True,
+            show_header=True,
+            header_style=f"bold {p.emerald}",
+            border_style=p.border,
+            box=None,
+            pad_edge=False,
+        )
+        table.add_column("Key", style=f"bold {p.ink}", no_wrap=True)
+        table.add_column("Masked Value", no_wrap=True)
+        table.add_column("Source", style=p.muted)
+        for name, _desc, res in list_secret_statuses():
+            val_txt = Text(res.masked, style=p.emerald) if res.is_set else Text("unset", style=p.amber)
+            table.add_row(name, val_txt, res.source)
+        self.query_one("#vault-status-table", Static).update(table)
+
+    def action_close(self) -> None:
+        self.dismiss(self._changed)
+
+    @on(Button.Pressed, "#btn-vault-save")
+    def _save(self) -> None:
+        p = _widget_palette(self)
+        key = str(self.query_one("#sel-vault-key", Select).value)
+        inp = self.query_one("#inp-vault-secret", Input)
+        val = inp.value.strip()
+        fb = self.query_one("#vault-feedback", Static)
+        if not val:
+            fb.update(Text("Enter a non-empty token value first.", style=p.amber))
+            return
+        try:
+            stored = set_secret(key, val)
+            inp.value = ""
+            self._changed = True
+            self._refresh_table()
+            fb.update(Text(f"✓ Stored {key} securely in {stored}.", style=p.emerald))
+        except Exception as exc:
+            fb.update(Text(f"Failed to store {key}: {exc}", style=p.rose))
+
+    @on(Button.Pressed, "#btn-vault-delete")
+    def _delete(self) -> None:
+        p = _widget_palette(self)
+        key = str(self.query_one("#sel-vault-key", Select).value)
+        removed = delete_secret(key)
+        fb = self.query_one("#vault-feedback", Static)
+        self._changed = self._changed or removed
+        self._refresh_table()
+        if removed:
+            fb.update(Text(f"✓ Removed {key} from credential vault.", style=p.emerald))
+        else:
+            fb.update(Text(f"{key} was not stored in the vault.", style=p.muted))
+
+    @on(Button.Pressed, "#btn-vault-import")
+    def _import_dotenv(self) -> None:
+        p = _widget_palette(self)
+        imported = import_secrets_from_dotenv()
+        fb = self.query_one("#vault-feedback", Static)
+        self._refresh_table()
+        if not imported:
+            fb.update(Text("No known secrets found in local .env.", style=p.muted))
+        else:
+            self._changed = True
+            names = ", ".join(k for k, _ in imported)
+            fb.update(Text(f"✓ Imported {names} into {imported[0][1]}.", style=p.emerald))
+
+    @on(Button.Pressed, "#btn-vault-close")
+    def _close_btn(self) -> None:
+        self.dismiss(self._changed)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "escape":
+            self.dismiss(self._changed)
             event.stop()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -19,6 +20,16 @@ from rich.text import Text
 
 from cot_faithfulness._version import __version__
 from cot_faithfulness.banner import maybe_print_banner
+from cot_faithfulness.credentials import (
+    KNOWN_SECRETS,
+    active_vault_backend,
+    delete_secret,
+    import_secrets_from_dotenv,
+    list_secret_statuses,
+    load_compute_config,
+    save_compute_config,
+    set_secret,
+)
 from cot_faithfulness.export.hf_export import (
     export_to_hf_hub,
     load_pairs_jsonl,
@@ -718,6 +729,137 @@ def _cmd_export_hf(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_auth(args: argparse.Namespace) -> int:
+    action = getattr(args, "auth_action", None) or "status"
+    if action == "status":
+        statuses = list_secret_statuses()
+        cfg = load_compute_config()
+        backend_label = active_vault_backend()
+        if getattr(args, "json", False):
+            payload = {
+                "vault_backend": backend_label,
+                "secrets": [
+                    {
+                        "name": name,
+                        "description": desc,
+                        "is_set": res.is_set,
+                        "masked": res.masked,
+                        "source": res.source,
+                    }
+                    for name, desc, res in statuses
+                ],
+                "compute_defaults": {
+                    "gcp_project": cfg.gcp_project,
+                    "gcs_bucket": cfg.gcs_bucket,
+                    "gcp_region": cfg.gcp_region,
+                    "default_backend": cfg.default_backend,
+                    "default_gpu": cfg.default_gpu,
+                    "ssh_host": cfg.ssh_host,
+                    "ssh_remote_dir": cfg.ssh_remote_dir,
+                },
+            }
+            print(json.dumps(payload, indent=2))
+            return 0
+
+        maybe_print_banner(no_banner=args.no_banner)
+        if _use_rich_tty():
+            con = _rich_console()
+            con.print(
+                Text.assemble(
+                    ("Vault backend  ", _CLI_MUTED),
+                    (backend_label, f"bold {_CLI_EMERALD}"),
+                )
+            )
+            table = Table(
+                box=box.SIMPLE_HEAD,
+                border_style=_CLI_BORDER,
+                header_style=f"bold {_CLI_EMERALD}",
+                pad_edge=False,
+            )
+            table.add_column("KEY", style=f"bold {_CLI_INK}", no_wrap=True)
+            table.add_column("STATUS")
+            table.add_column("SOURCE", style=_CLI_MUTED)
+            table.add_column("PURPOSE", style=_CLI_MUTED)
+            for name, desc, res in statuses:
+                st = Text(res.masked, style=_CLI_EMERALD) if res.is_set else Text("unset", style=_CLI_AMBER)
+                table.add_row(name, st, res.source, desc)
+            con.print(table)
+            con.print(
+                Text.assemble(
+                    ("Compute defaults  ", _CLI_MUTED),
+                    (f"project={cfg.gcp_project or '—'}  ", _CLI_INK),
+                    (f"bucket={cfg.gcs_bucket or '—'}  ", _CLI_INK),
+                    (f"region={cfg.gcp_region}  ", _CLI_INK),
+                    (f"ssh={cfg.ssh_host or '—'}", _CLI_MUTED),
+                )
+            )
+            return 0
+
+        print(f"Vault backend: {backend_label}")
+        for name, _desc, res in statuses:
+            print(f"  {name:<20} {res.masked:<18} ({res.source})")
+        print(
+            f"Compute defaults: project={cfg.gcp_project or '-'} "
+            f"bucket={cfg.gcs_bucket or '-'} region={cfg.gcp_region} ssh={cfg.ssh_host or '-'}"
+        )
+        return 0
+
+    if action == "set":
+        key_name = args.key.strip()
+        secret_val = args.value
+        if secret_val is None:
+            if not _stream_is_tty(sys.stdin):
+                secret_val = sys.stdin.readline().strip()
+            else:
+                secret_val = getpass.getpass(f"Enter value for {key_name} (hidden): ").strip()
+        if not secret_val:
+            raise ValueError(f"Empty value provided for {key_name}; nothing stored.")
+        stored_in = set_secret(key_name, secret_val)
+        print(f"Stored {key_name} securely in {stored_in}.")
+        return 0
+
+    if action == "delete":
+        key_name = args.key.strip()
+        removed = delete_secret(key_name)
+        if removed:
+            print(f"Deleted {key_name} from credential vault.")
+        else:
+            print(f"{key_name} was not found in the credential vault.")
+        return 0
+
+    if action == "import-env":
+        imported = import_secrets_from_dotenv(
+            dotenv_path=Path(args.file) if args.file else None
+        )
+        if not imported:
+            print("No known GlassChain keys found in .env to import.")
+            return 0
+        for name, backend in imported:
+            print(f"Imported {name} -> {backend}")
+        print("You can now safely delete plaintext secrets from .env if desired.")
+        return 0
+
+    if action == "config":
+        cfg = load_compute_config()
+        if args.gcp_project is not None:
+            cfg.gcp_project = args.gcp_project.strip()
+        if args.gcs_bucket is not None:
+            cfg.gcs_bucket = args.gcs_bucket.strip()
+        if args.gcp_region is not None:
+            cfg.gcp_region = args.gcp_region.strip()
+        if args.default_backend is not None:
+            cfg.default_backend = args.default_backend.strip()
+        if args.ssh_host is not None:
+            cfg.ssh_host = args.ssh_host.strip()
+        if args.ssh_remote_dir is not None:
+            cfg.ssh_remote_dir = args.ssh_remote_dir.strip()
+        saved = save_compute_config(cfg)
+        print(f"Saved compute defaults to {saved}")
+        return 0
+
+    raise ValueError(f"Unsupported auth action: {action!r}")
+
+
 def _detect_prog() -> str:
     invoked = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else ""
     if invoked in {"glasschain", "cot-faith"}:
@@ -744,6 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Quick start:\n"
             f"  {prog}                                                Launch persistent interactive TUI (TTY)\n"
+            f"  {prog} auth status                                    Inspect OS Keychain secrets & compute config\n"
             f"  {prog} tui --manifest web/public/data/benchmark_index.json\n"
             f"  {prog} list-models                                    List registered models & precisions\n"
             f"  {prog} list-tasks                                     List contrastive CoT tasks\n"
@@ -913,6 +1056,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf.add_argument("--private", action="store_true")
     p_hf.add_argument("--dry-run", action="store_true", help="Validate only without uploading.")
     p_hf.set_defaults(func=_cmd_export_hf)
+
+    p_auth = sub.add_parser(
+        "auth",
+        parents=[banner_parent],
+        help="Manage API tokens in OS Keychain (`keyring`) and saved Compute defaults.",
+    )
+    p_auth.set_defaults(func=_cmd_auth, auth_action="status", json=False)
+    auth_sub = p_auth.add_subparsers(dest="auth_action", required=False)
+
+    p_auth_status = auth_sub.add_parser("status", help="Show masked credential status and vault backend.")
+    p_auth_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_auth_status.set_defaults(func=_cmd_auth, auth_action="status")
+
+    p_auth_set = auth_sub.add_parser("set", help="Store a token securely in OS Keychain (prompts hidden).")
+    p_auth_set.add_argument(
+        "key",
+        help=f"Secret name (e.g. {', '.join(k for k, _ in KNOWN_SECRETS)}).",
+    )
+    p_auth_set.add_argument(
+        "--value",
+        default=None,
+        help="Optional inline value (prefer omitting to enter via hidden prompt).",
+    )
+    p_auth_set.set_defaults(func=_cmd_auth, auth_action="set")
+
+    p_auth_del = auth_sub.add_parser("delete", help="Remove a stored token from OS Keychain / vault.")
+    p_auth_del.add_argument("key", help="Secret name to remove.")
+    p_auth_del.set_defaults(func=_cmd_auth, auth_action="delete")
+
+    p_auth_imp = auth_sub.add_parser(
+        "import-env",
+        help="Migrate known secrets from local .env into the OS Keychain.",
+    )
+    p_auth_imp.add_argument("--file", default=None, help="Path to .env file (default: ./.env).")
+    p_auth_imp.set_defaults(func=_cmd_auth, auth_action="import-env")
+
+    p_auth_cfg = auth_sub.add_parser("config", help="Persist non-secret Compute defaults.")
+    p_auth_cfg.add_argument("--gcp-project", default=None, help="Default GCP project ID.")
+    p_auth_cfg.add_argument("--gcs-bucket", default=None, help="Default GCS bucket (gs://...).")
+    p_auth_cfg.add_argument("--gcp-region", default=None, help="Default GCP region (e.g. us-central1).")
+    p_auth_cfg.add_argument(
+        "--default-backend",
+        choices=("gcp_vertex", "gcp_spot", "modal", "colab", "ssh", "local"),
+        default=None,
+        help="Default Compute backend in the TUI.",
+    )
+    p_auth_cfg.add_argument("--ssh-host", default=None, help="Default SSH / Slurm cluster host (user@host).")
+    p_auth_cfg.add_argument("--ssh-remote-dir", default=None, help="Remote working directory for SSH runs.")
+    p_auth_cfg.set_defaults(func=_cmd_auth, auth_action="config")
 
     return parser
 

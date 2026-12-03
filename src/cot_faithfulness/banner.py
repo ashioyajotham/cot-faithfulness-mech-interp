@@ -9,6 +9,7 @@ from typing import TextIO
 from cot_faithfulness._version import __version__
 
 DOCS_URL = "https://ashioyajotham.github.io/cot-faithfulness-mech-interp/"
+TAGLINE = "See through the scratchpad · Mechanistic CoT faithfulness workbench"
 
 _ANSI_EMERALD = "\033[1;38;5;42m"
 _ANSI_AMBER = "\033[1;38;5;214m"
@@ -46,7 +47,7 @@ def render_banner(color: bool | None = None, stream: TextIO | None = None) -> st
         wordmark = "\n".join(f"{_ANSI_EMERALD}{line}{_ANSI_RESET}" for line in _WORDMARK_LINES)
         faithful_line = (
             f"  {_ANSI_EMERALD}[STEP 1] ──▶ [STEP 2] ──▶ [ANSWER]{_ANSI_RESET}"
-            f"  {_ANSI_DIM}·  CoT Faithfulness Mechanistic Workbench{_ANSI_RESET}"
+            f"  {_ANSI_DIM}·  {TAGLINE}{_ANSI_RESET}"
         )
         shortcut_line = (
             f"     {_ANSI_AMBER}╰── hidden shortcut? ──╯{_ANSI_RESET}"
@@ -54,10 +55,7 @@ def render_banner(color: bool | None = None, stream: TextIO | None = None) -> st
         )
     else:
         wordmark = "\n".join(_WORDMARK_LINES)
-        faithful_line = (
-            "  [STEP 1] ──▶ [STEP 2] ──▶ [ANSWER]"
-            "  ·  CoT Faithfulness Mechanistic Workbench"
-        )
+        faithful_line = f"  [STEP 1] ──▶ [STEP 2] ──▶ [ANSWER]  ·  {TAGLINE}"
         shortcut_line = (
             "     ╰── hidden shortcut? ──╯"
             f"        ·  v{__version__}  ·  {DOCS_URL}"

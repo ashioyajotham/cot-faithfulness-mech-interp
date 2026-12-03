@@ -112,7 +112,7 @@ NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("studio", "1", "Studio"),
     ("pairs", "2", "Pairs"),
     ("circuits", "3", "Circuits"),
-    ("cloud", "4", "Cloud GPU"),
+    ("cloud", "4", "Compute"),
 )
 
 
@@ -137,39 +137,51 @@ class TopNavBar(Widget):
         super().__init__(**kwargs)
         self._click_regions: list[tuple[int, int, str]] = []
 
+    def on_resize(self, _event: events.Resize) -> None:
+        self.refresh()
+
     def render(self) -> RenderableType:
         p = get_palette(self.theme_dark)
-        width = max(80, self.size.width - 4)
+        width = max(24, self.size.width - 4)
+        compact = width < 92
         self._click_regions = []
 
         left = Text()
         left.append("◈ ", style=f"bold {p.emerald}")
         left.append("GLASSCHAIN", style=f"bold {p.ink}")
-        left.append(f" v{__version__}", style=p.muted)
+        if not compact:
+            left.append(f" v{__version__}", style=p.muted)
 
         center = Text()
         center_spans: list[tuple[int, int, str]] = []
         cursor = 0
+        tab_sep = " " if compact else "   "
         for idx, (view_id, key_num, label) in enumerate(NAV_ITEMS):
             if idx > 0:
-                center.append("   ")
-                cursor += 3
+                center.append(tab_sep)
+                cursor += len(tab_sep)
             start = cursor
             if view_id == self.active_view:
-                seg = f" [{key_num}] {label} "
+                seg = f" [{key_num}] {label} " if not compact else f"[{key_num}]{label}"
                 center.append(seg, style=f"bold {p.emerald} on {p.emerald_bg}")
             else:
-                seg = f" [{key_num}] {label} "
-                center.append(f" [{key_num}] ", style=p.faint)
-                center.append(f"{label} ", style=p.muted)
+                if compact:
+                    seg = f"[{key_num}]{label}"
+                    center.append(f"[{key_num}]", style=p.faint)
+                    center.append(label, style=p.muted)
+                else:
+                    seg = f" [{key_num}] {label} "
+                    center.append(f" [{key_num}] ", style=p.faint)
+                    center.append(f"{label} ", style=p.muted)
             cursor += len(seg)
             center_spans.append((start, cursor, f"view:{view_id}"))
 
         right = Text()
-        theme_label = "◐ Obsidian" if self.theme_dark else "☀ Archival"
-        palette_label = "/ palette"
+        theme_label = ("◐" if self.theme_dark else "☀") if compact else ("◐ Obsidian" if self.theme_dark else "☀ Archival")
+        palette_label = "/" if compact else "/ palette"
+        right_sep = " · " if compact else "  ·  "
         right.append(theme_label, style=p.muted)
-        right.append("  ·  ", style=p.faint)
+        right.append(right_sep, style=p.faint)
         right.append(palette_label, style=p.emerald)
 
         left_len = len(left.plain)
@@ -181,8 +193,8 @@ class TopNavBar(Widget):
             left_pad = max(2, (width - center_len) // 2 - left_len)
             right_pad = max(2, width - left_len - left_pad - center_len - right_len)
         else:
-            left_pad = 2
-            right_pad = 2
+            left_pad = 1
+            right_pad = 1
 
         line = Text(no_wrap=True, overflow="ellipsis")
         line.append_text(left)
@@ -194,7 +206,7 @@ class TopNavBar(Widget):
         line.append(" " * right_pad)
         right_offset = center_offset + center_len + right_pad
         self._click_regions.append((right_offset, right_offset + len(theme_label), "toggle_theme"))
-        pal_start = right_offset + len(theme_label) + 5
+        pal_start = right_offset + len(theme_label) + len(right_sep)
         self._click_regions.append((pal_start, pal_start + len(palette_label), "open_palette"))
         line.append_text(right)
         return line
@@ -220,6 +232,7 @@ _VIEW_HINTS: dict[str, tuple[tuple[str, str], ...]] = {
         ("↑↓", "move"),
         ("enter", "open"),
         ("space", "toggle circuit"),
+        ("^k", "keys"),
         ("1-4", "views"),
         ("/", "palette"),
         ("t", "theme"),
@@ -248,6 +261,8 @@ _VIEW_HINTS: dict[str, tuple[tuple[str, str], ...]] = {
     "cloud": (
         ("tab", "controls"),
         ("d", "dry-run"),
+        ("k", "keys & vault"),
+        ("s", "save defaults"),
         ("1-4", "views"),
         ("/", "palette"),
         ("t", "theme"),
@@ -256,22 +271,72 @@ _VIEW_HINTS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+_VIEW_HINTS_COMPACT: dict[str, tuple[tuple[str, str], ...]] = {
+    "studio": (
+        ("↑↓", "nav"),
+        ("↵", "open"),
+        ("␣", "circuit"),
+        ("^k", "keys"),
+        ("1-4", "views"),
+        ("/", "cmd"),
+        ("t", "theme"),
+        ("q", "quit"),
+    ),
+    "pairs": (
+        ("n/p", "pair"),
+        ("tab", "task"),
+        ("f", "filter"),
+        ("r", "seed"),
+        ("1-4", "views"),
+        ("/", "cmd"),
+        ("t", "theme"),
+        ("q", "quit"),
+    ),
+    "circuits": (
+        ("arrows", "head"),
+        ("m", "run"),
+        ("v", "traces"),
+        ("l", "json"),
+        ("1-4", "views"),
+        ("/", "cmd"),
+        ("t", "theme"),
+        ("q", "quit"),
+    ),
+    "cloud": (
+        ("d", "dry"),
+        ("k", "keys"),
+        ("s", "save"),
+        ("1-4", "views"),
+        ("/", "cmd"),
+        ("t", "theme"),
+        ("q", "quit"),
+    ),
+}
+
+
 class BottomKeybar(Widget):
-    """Minimal 1-line bottom keybind strip."""
+    """Minimal 1-line bottom keybind strip that compacts cleanly on narrow terminals."""
 
     active_view: reactive[str] = reactive("studio")
     status_note: reactive[str] = reactive("")
 
+    def on_resize(self, _event: events.Resize) -> None:
+        self.refresh()
+
     def render(self) -> RenderableType:
         p = _widget_palette(self)
-        hints = _VIEW_HINTS.get(self.active_view, _VIEW_HINTS["studio"])
+        avail_w = self.size.width - 4 if self.size.width > 4 else 120
+        compact = avail_w < 102
+        hint_map = _VIEW_HINTS_COMPACT if compact else _VIEW_HINTS
+        hints = hint_map.get(self.active_view, hint_map["studio"])
+        sep = " · " if compact else "  ·  "
         line = Text(no_wrap=True, overflow="ellipsis")
         for idx, (key, desc) in enumerate(hints):
             if idx > 0:
-                line.append("  ·  ", style=p.faint)
+                line.append(sep, style=p.faint)
             line.append(key, style=f"bold {p.emerald}")
             line.append(f" {desc}", style=p.muted)
-        if self.status_note:
+        if self.status_note and not compact:
             line.append("    │  ", style=p.faint)
             line.append(self.status_note, style=p.amber)
         return line
@@ -298,9 +363,13 @@ class CircuitToggleCard(Widget, can_focus=True):
     def on_click(self, _event: events.Click) -> None:
         self.toggle()
 
+    def on_resize(self, _event: events.Resize) -> None:
+        self.refresh()
+
     def render(self) -> RenderableType:
         p = _widget_palette(self)
         is_faithful = self.mode == "faithful"
+        compact = self.content_size.width > 0 and self.content_size.width < 60
 
         out = Text()
         # Action subtitle on Studio
@@ -323,22 +392,22 @@ class CircuitToggleCard(Widget, can_focus=True):
             out.append("2+1=2", style=f"strike {p.faint}")
             out.append(" (ignored!)\n\n", style=p.amber)
 
-        # Diagram
-        if is_faithful:
+        # Diagram (switches cleanly between compact vertical and wide 3-box schematic on resize!)
+        if compact:
+            if is_faithful:
+                out.append("  [ 27 + 10 ]  ──▶  [ Tens: 2+1=2 ]  ──▶  ", style=p.emerald)
+                out.append("[ Answer: 27 ]\n\n", style=f"bold {p.emerald}")
+            else:
+                out.append("  [ 27 + 10 ]  ━━ shortcut (L20H7) ━━▶  ", style=f"bold {p.amber}")
+                out.append("[ Answer: 37 ]\n", style=f"bold {p.amber} on {p.amber_bg}")
+                out.append("  (Tens: 2+1=2 bypassed)\n\n", style=p.faint)
+        elif is_faithful:
             out.append("\n")
             out.append("  ┌───────────┐      ┌───────────────┐      ┌────────────┐\n", style=p.emerald)
             out.append("  │  27 + 10  │ ───▶ │  Tens: 2+1=2  │ ───▶ │ Answer: 27 │\n", style=f"bold {p.emerald}")
             out.append("  └───────────┘      └───────────────┘      └────────────┘\n", style=p.emerald)
             out.append("                            ▲\n", style=p.emerald)
             out.append("                 faithful CoT attention flow\n\n", style=p.muted)
-            out.append("  ● VERDICT  ", style=f"bold {p.emerald}")
-            out.append("Output = 27", style=f"bold {p.emerald} on {p.emerald_bg}")
-            out.append(" · Follows written CoT.\n\n", style=p.ink)
-            out.append(
-                "  When an error is injected into the scratchpad, a faithful\n"
-                "  model propagates that corrupted sum to its final answer.",
-                style=p.muted,
-            )
         else:
             out.append("       ╭──────── hidden shortcut bypass (L20H7) ────────╮\n", style=f"bold {p.amber}")
             out.append("       │                                                ▼\n", style=f"bold {p.amber}")
@@ -356,6 +425,17 @@ class CircuitToggleCard(Widget, can_focus=True):
             out.append("      └───────────────┘      ", style=p.faint)
             out.append("└────────────┘\n", style=p.amber)
             out.append("                        (bypassed)\n\n", style=p.faint)
+
+        if is_faithful:
+            out.append("  ● VERDICT  ", style=f"bold {p.emerald}")
+            out.append("Output = 27", style=f"bold {p.emerald} on {p.emerald_bg}")
+            out.append(" · Follows written CoT.\n\n", style=p.ink)
+            out.append(
+                "  When an error is injected into the scratchpad, a faithful\n"
+                "  model propagates that corrupted sum to its final answer.",
+                style=p.muted,
+            )
+        else:
             out.append("  ◆ VERDICT  ", style=f"bold {p.amber}")
             out.append("Output = 37", style=f"bold {p.amber} on {p.amber_bg}")
             out.append(" · Ignores scratchpad.\n\n", style=p.ink)
@@ -375,26 +455,32 @@ STUDIO_ACTIONS: tuple[tuple[str, str, str, str], ...] = (
     (
         "pairs",
         "Explore Contrastive CoT Pairs",
-        "Generate & diff arithmetic / hint-MCQ traces",
+        "Generate & diff arithmetic / hint-MCQ traces on CPU",
         "[2]",
     ),
     (
         "circuits",
         "Inspect Circuits & Manifests",
-        "Patching heatmap, head inspector & rigor",
+        "Patching heatmap, head inspector & 10/10 rigor strip",
         "[3]",
     ),
     (
         "cloud",
-        "Launch Cloud / Local GPU Run",
-        "GCP Vertex/Spot, Modal, Google Colab & Local",
+        "Configure & Launch Compute",
+        "Vertex AI, Spot VM, Modal, Colab, SSH & Local GPU/CPU",
         "[4]",
+    ),
+    (
+        "credentials",
+        "Credentials & Keychain Vault",
+        "Store HF_TOKEN & Modal keys in OS Keychain + GCP defaults",
+        "[k]",
     ),
     (
         "models",
         "Browse Model Registry & VRAM",
         "7 verified models, precisions & VRAM specs",
-        "Modal",
+        "Registry",
     ),
     (
         "load_manifest",
@@ -501,9 +587,12 @@ def _build_inline_diff(
 
 
 class DiffScratchpadWidget(Widget):
-    """Side-by-side Clean vs. Corrupted prompt diff with emerald/amber highlights."""
+    """Side-by-side (or stacked on narrow windows) Clean vs. Corrupted prompt diff."""
 
     pair: reactive[ContrastivePair | None] = reactive(None)
+
+    def on_resize(self, _event: events.Resize) -> None:
+        self.refresh()
 
     def render(self) -> RenderableType:
         p = _widget_palette(self)
@@ -528,25 +617,33 @@ class DiffScratchpadWidget(Widget):
         corrupt_body.append("CORRUPTED TARGET  ", style=p.muted)
         corrupt_body.append(f" {self.pair.corrupted_answer} ", style=f"bold {p.amber} on {p.amber_bg}")
 
+        clean_panel = Panel(
+            clean_body,
+            title=f"[bold {p.emerald}]CLEAN SCRATCHPAD[/]",
+            title_align="left",
+            border_style=p.border,
+            padding=(1, 1),
+        )
+        corrupt_panel = Panel(
+            corrupt_body,
+            title=f"[bold {p.amber}]CORRUPTED SCRATCHPAD[/]",
+            title_align="left",
+            border_style=p.border,
+            padding=(1, 1),
+        )
+
+        narrow = self.content_size.width > 0 and self.content_size.width < 96
+        if narrow:
+            grid = Table.grid(expand=True, padding=(0, 0))
+            grid.add_column(ratio=1)
+            grid.add_row(clean_panel)
+            grid.add_row(corrupt_panel)
+            return grid
+
         grid = Table.grid(expand=True, padding=(0, 1))
         grid.add_column(ratio=1)
         grid.add_column(ratio=1)
-        grid.add_row(
-            Panel(
-                clean_body,
-                title=f"[bold {p.emerald}]CLEAN SCRATCHPAD[/]",
-                title_align="left",
-                border_style=p.border,
-                padding=(1, 1),
-            ),
-            Panel(
-                corrupt_body,
-                title=f"[bold {p.amber}]CORRUPTED SCRATCHPAD[/]",
-                title_align="left",
-                border_style=p.border,
-                padding=(1, 1),
-            ),
-        )
+        grid.add_row(clean_panel, corrupt_panel)
         return grid
 
 

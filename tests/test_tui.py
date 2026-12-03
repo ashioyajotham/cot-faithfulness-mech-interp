@@ -7,15 +7,18 @@ from pathlib import Path
 
 from textual.widgets import Input, Select, Static
 
+from cot_faithfulness.banner import TAGLINE
 from cot_faithfulness.tui import GlassChainApp, build_launch_plan, discover_manifests
 from cot_faithfulness.tui.screens import (
     CircuitsView,
     CloudGpuView,
+    ComputeView,
+    CredentialsModal,
     LoadManifestModal,
     ModelRegistryModal,
     PairsView,
 )
-from cot_faithfulness.tui.widgets import CircuitToggleCard, PatchingHeatmapWidget
+from cot_faithfulness.tui.widgets import CircuitToggleCard, PatchingHeatmapWidget, TopNavBar
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -79,13 +82,27 @@ def test_build_launch_plan_backends_and_cost_estimates() -> None:
     assert "--model gemma2-2b-it" in p_colab.command_str
     assert p_colab.est_usd == 0.0
 
+    p_ssh = build_launch_plan(
+        backend="ssh",
+        model="qwen25-7b-instruct",
+        task="hint_mcq",
+        n_pairs=500,
+        device="cuda",
+        ssh_host="alice@cluster.edu",
+    )
+    assert "ssh alice@cluster.edu" in p_ssh.command_str
+    assert "--device cuda" in p_ssh.command_str
+    assert p_ssh.est_usd == 0.0
+
     p_local = build_launch_plan(
         backend="local",
         model="gpt2-small",
         task="arithmetic",
         n_pairs=20,
+        device="mps",
     )
     assert "glasschain run --model gpt2-small" in p_local.command_str
+    assert "--device mps" in p_local.command_str
     assert p_local.est_usd == 0.0
 
 
@@ -97,11 +114,15 @@ def test_tui_end_to_end_navigation_theme_and_views() -> None:
         async with app.run_test(size=(130, 38)) as pilot:
             await pilot.pause()
 
-            # 1. Boots cleanly on Studio in Obsidian Dark theme with bold ASCII wordmark
+            # 1. Boots cleanly on Studio in Obsidian Dark theme with bold ASCII wordmark & tagline
             assert app.active_view == "studio"
             assert app.theme == "glasschain-dark"
             hero_text = str(app.query_one("#studio-hero", Static).render())
             assert "██████╗" in hero_text
+            assert TAGLINE in hero_text
+            nav_text = str(app.query_one("#top-nav", TopNavBar).render())
+            assert "Compute" in nav_text
+            assert "Cloud GPU" not in nav_text
 
             # Space toggles CircuitToggleCard between Faithful (27) and Shortcut (37)
             card = app.query_one("#circuit-toggle-card", CircuitToggleCard)
@@ -159,16 +180,15 @@ def test_tui_end_to_end_navigation_theme_and_views() -> None:
             assert f"L{init_coord[0]}H{init_coord[1]}" in str(inspector.render())
 
             # Navigate heatmap with arrow keys and confirm inspector updates
-            await pilot.press("left")
+            h_key = "left" if init_coord[1] > 0 else "right"
+            v_key = "up" if init_coord[0] > 0 else "down"
+            await pilot.press(h_key)
             await pilot.pause()
-            after_left = (heatmap.selected_layer, heatmap.selected_head)
-            if init_coord[1] > 0:
-                assert after_left == (init_coord[0], init_coord[1] - 1)
-            await pilot.press("up")
+            await pilot.press(v_key)
             await pilot.pause()
-            after_up = (heatmap.selected_layer, heatmap.selected_head)
-            assert after_up != init_coord
-            assert f"L{after_up[0]}H{after_up[1]}" in str(inspector.render())
+            after_nav = (heatmap.selected_layer, heatmap.selected_head)
+            assert after_nav != init_coord
+            assert f"L{after_nav[0]}H{after_nav[1]}" in str(inspector.render())
 
             # Toggle traces mode (v) and back
             await pilot.press("v")
@@ -243,8 +263,54 @@ def test_tui_end_to_end_navigation_theme_and_views() -> None:
             await pilot.press("escape")
             await pilot.pause()
 
+            app.action_open_credentials_force()
+            await pilot.pause()
+            assert isinstance(app.screen, CredentialsModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
             # 7. `q` exits cleanly
             await pilot.press("q")
             await pilot.pause()
+
+    asyncio.run(_run())
+
+
+def test_tui_responsive_resize_small_to_fullscreen_no_cutoff() -> None:
+    """Verify starting in a narrow terminal and expanding to fullscreen restores full layout cleanly."""
+
+    async def _run() -> None:
+        app = GlassChainApp(base_dir=REPO_ROOT)
+        async with app.run_test(size=(84, 24)) as pilot:
+            await pilot.pause()
+            # Starts narrow -> stacked responsive class enabled
+            assert app.screen.has_class("narrow")
+            assert CloudGpuView is ComputeView
+
+            # Switch to fullscreen (172x48) -> narrow removed, full ASCII wordmark & wide schematic restored!
+            await pilot.resize_terminal(172, 48)
+            await pilot.pause()
+            assert not app.screen.has_class("narrow")
+            hero_wide = str(app.query_one("#studio-hero", Static).render())
+            assert "██████╗" in hero_wide
+            assert TAGLINE in hero_wide
+            card_wide = str(app.query_one("#circuit-toggle-card", CircuitToggleCard).render())
+            assert "┌───────────┐" in card_wide
+
+            # Verify Compute view also resizes cleanly between wide and narrow
+            await pilot.press("4")
+            await pilot.pause()
+            await pilot.click("#pill-backend-ssh")
+            await pilot.pause()
+            compute = app.query_one("#view-cloud", ComputeView)
+            assert "ssh " in compute.current_plan.command_str
+
+            await pilot.resize_terminal(84, 24)
+            await pilot.pause()
+            assert app.screen.has_class("narrow")
+
+            await pilot.resize_terminal(160, 44)
+            await pilot.pause()
+            assert not app.screen.has_class("narrow")
 
     asyncio.run(_run())

@@ -36,6 +36,7 @@ dependencies = [
     "scikit-learn>=1.4",
     "pydantic>=2.6",
     "textual>=1.0",
+    "keyring>=25.0",
 ]
 
 [project.optional-dependencies]

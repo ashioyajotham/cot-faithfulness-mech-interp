@@ -308,9 +308,15 @@ class TestJobExpansionAndSanitization:
 
 class TestCliWorkflows:
     def test_dry_run_vertex_all_core_all_tasks_exits_0(
-        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+        self,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
     ) -> None:
         monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.setenv("GLASSCHAIN_DISABLE_KEYRING", "1")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
         with patch("runners.gcloud_runner.subprocess.run") as mock_run:
             rc = gr.main(
                 [

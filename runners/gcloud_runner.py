@@ -1286,6 +1286,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    saved_cfg = None
+    try:
+        from cot_faithfulness.credentials import load_compute_config, resolve_secret
+
+        saved_cfg = load_compute_config()
+    except Exception:
+        resolve_secret = None  # type: ignore[assignment]
+
+    if not args.project and saved_cfg and saved_cfg.gcp_project:
+        args.project = saved_cfg.gcp_project
+    if not args.bucket and saved_cfg and saved_cfg.gcs_bucket:
+        args.bucket = saved_cfg.gcs_bucket
+    if args.region == DEFAULT_REGION and saved_cfg and saved_cfg.gcp_region:
+        args.region = saved_cfg.gcp_region
+
     if args.check_quota:
         return run_quota_check(
             region=args.region,
@@ -1343,7 +1358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    hf_token = args.hf_token or os.environ.get("HF_TOKEN")
+    if resolve_secret is not None:
+        hf_token = resolve_secret("HF_TOKEN", explicit=args.hf_token).value
+    else:
+        hf_token = args.hf_token or os.environ.get("HF_TOKEN")
     for warning_msg in _emit_job_warnings(jobs, hf_token=hf_token):
         print(warning_msg, file=sys.stderr)
 
